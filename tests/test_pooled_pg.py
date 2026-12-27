@@ -466,3 +466,61 @@ def test_context_manager():
         assert db_con.num_queries == 2
         with pytest.raises(TooManyConnectionsError):
             pool.connection()
+
+
+def test_reset_transaction_after_error():
+    """Check that a transaction is rolled back after a failed statement."""
+    pool = PooledPg(1)
+    db = pool.connection()
+    con = db._con
+    db.begin()
+    with pytest.raises(pg.ProgrammingError):
+        db.query('error')
+    assert con._transaction
+    db.close()
+    assert not con._transaction
+    assert con.session == ['begin', 'rollback']
+    assert pool.connection()._con is con
+
+
+def test_transaction_continues_after_error():
+    """Check that an error does not end a transaction prematurely."""
+    pool = PooledPg(1)
+    with pool.connection() as db:
+        con = db._con
+        db.begin()
+        with pytest.raises(pg.ProgrammingError):
+            db.query('error')
+        assert con._transaction
+        db.commit()
+        assert not con._transaction
+    assert con.session == ['begin', 'commit']
+
+
+def test_lost_connection_recovers_with_begin():
+    """Check that lost connections are reopened by starting a transaction."""
+    pool = PooledPg(1, 1, 1)
+    with pool.connection() as db:
+        con = db._con
+        assert db.query('select test') == 'test'
+    pg_con = con._con.db
+    query = pg_con.query
+
+    def lost_query(qstr):
+        """Notice a lost connection only when it is used."""
+        if not pg_con.valid:
+            pg_con.status = False
+            raise pg.InternalError
+        return query(qstr)
+
+    pg_con.query = lost_query
+    for _i in range(3):
+        # the connection is lost while it is idle in the pool
+        pg_con.valid = False
+        assert pg_con.status
+        with pool.connection() as db:
+            assert db._con is con
+            db.begin()
+            assert db.query('select test') == 'test'
+            db.commit()
+        assert con.session == ['begin', 'commit']

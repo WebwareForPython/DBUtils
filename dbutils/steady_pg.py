@@ -222,15 +222,29 @@ class SteadyPgConnection:
                     self.rollback()
 
     def begin(self, sql=None):
-        """Begin a transaction."""
-        self._transaction = True
+        """Begin a transaction.
+
+        If the underlying connection has its own method for this purpose,
+        it is used, and the argument is passed on to it as transaction mode.
+        """
         try:
             begin = self._con.begin
         except AttributeError:
-            return self._con.query(sql or 'begin')
+            begin, args = self._con.query, (sql or 'begin',)
         else:
             # use existing method if available
-            return begin(sql=sql) if sql else begin()
+            args = (sql,) if sql else ()
+        # As long as the transaction has not been started, the connection
+        # can still be replaced, so begin it with a tough method.  Otherwise
+        # a pooled connection that has been lost would never be reopened
+        # if it is only used inside of transactions.
+        try:
+            return self._get_tough_method(begin)(*args)
+        finally:
+            self._transaction = True
+
+    # alias name used by PyGreSQL, must be tracked as well
+    start = begin
 
     def end(self, sql=None):
         """Commit the current transaction."""
@@ -240,7 +254,8 @@ class SteadyPgConnection:
         except AttributeError:
             return self._con.query(sql or 'end')
         else:
-            return end(sql=sql) if sql else end()
+            # the existing method does not support any arguments
+            return self._con.query(sql) if sql else end()
 
     def commit(self, sql=None):
         """Commit the current transaction."""
@@ -250,17 +265,28 @@ class SteadyPgConnection:
         except AttributeError:
             return self._con.query(sql or 'commit')
         else:
-            return commit(sql=sql) if sql else commit()
+            # the existing method does not support any arguments
+            return self._con.query(sql) if sql else commit()
 
     def rollback(self, sql=None):
-        """Rollback the current transaction."""
-        self._transaction = False
+        """Rollback the current transaction.
+
+        If the underlying connection has its own method for this purpose,
+        it is used, and the argument is passed on to it as the name of a
+        savepoint.  In this case, the transaction itself stays open.
+        """
         try:
             rollback = self._con.rollback
         except AttributeError:
+            self._transaction = False
             return self._con.query(sql or 'rollback')
-        else:
-            return rollback(sql=sql) if sql else rollback()
+        if sql:
+            return rollback(sql)
+        self._transaction = False
+        return rollback()
+
+    # alias name used by PyGreSQL, must be tracked as well
+    abort = rollback
 
     def _get_tough_method(self, method):
         """Return a "tough" version of a connection class method.
@@ -284,7 +310,16 @@ class SteadyPgConnection:
                 result = method(*args, **kwargs)  # try connection method
             except Exception:  # error in query
                 if transaction:  # inside a transaction
-                    self._transaction = False
+                    # The transaction is only over if the connection has
+                    # been lost.  Otherwise it is still open on the server
+                    # (and possibly aborted), so it must stay marked until
+                    # it is explicitly ended or the connection is reset.
+                    try:
+                        lost = not self._con.db.status
+                    except Exception:
+                        lost = True
+                    if lost:
+                        self._transaction = False
                     raise  # propagate the error
                 if self._con.db.status:  # if it was not a connection problem
                     raise  # then propagate the error

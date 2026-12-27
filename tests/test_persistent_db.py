@@ -333,9 +333,12 @@ def test_failed_transaction(dbapi):
     with pytest.raises(dbapi.InternalError):
         cursor.execute('select test')
     cursor.execute('select test')
+    # cancelling does not end the transaction
     db.begin()
     db.cancel()
     db._con.close()
+    with pytest.raises(dbapi.InternalError):
+        cursor.execute('select test')
     cursor.execute('select test')
 
 

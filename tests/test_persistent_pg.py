@@ -178,3 +178,16 @@ def test_context_manager():
     with persist.connection() as db:
         db.query('select test')
         assert db.num_queries == 1
+
+
+def test_close_after_error_in_transaction():
+    """Check that closing ends a transaction after a failed statement."""
+    persist = PersistentPg()
+    db = persist.connection()
+    db.begin()
+    with pytest.raises(pg.ProgrammingError):
+        db.query('error')
+    assert db._transaction
+    db.close()
+    assert not db._transaction
+    assert db._con.session == []

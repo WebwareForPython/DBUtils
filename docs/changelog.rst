@@ -4,14 +4,35 @@ Changelog for DBUtils
 3.2.1
 =====
 
-DBUtils 3.2.1 has not been released yet.
+DBUtils 3.2.1 was released on December 27, 2026.
 
 Changes:
 
 * Support Python version 3.15.
 
+Security fix:
+
+* Fixed ``PooledPg`` and ``PersistentPg`` not rolling back a transaction when
+  a statement in it had failed. The next user of the connection then continued
+  in the old transaction, so that requests could fail or changes of a failed
+  request could be committed. This affects all versions since 1.1. Thanks to
+  the F1Security Team HLML (@HLMLSAMDO) for finding and reporting this problem.
+
 Bugfixes:
 
+* Fixed transactions being left open in ``PersistentDB``, and in ``PooledDB``
+  with ``reset=False``, when a statement had failed and the connection could
+  not be reopened (this problem existed only in version 3.2.0).
+* The ``cancel()`` method of steady DB-API 2 connections does not mark the
+  transaction as ended any more, since it only cancels the current statement.
+  You still need to call ``rollback()`` afterwards.
+* Transactions of steady PyGreSQL connections are now also tracked when they
+  are started with ``start()`` or ended with ``abort()``.
+* Fixed ``PooledPg`` never reopening lost connections when they were only used
+  with explicit transactions.
+* Fixed the ``begin()``, ``end()``, ``commit()`` and ``rollback()`` methods of
+  steady PyGreSQL connections raising a ``TypeError`` when they were called
+  with an argument.
 * Fixed ``PooledDB`` exceeding ``maxconnections`` when shared and dedicated
   connections were used at the same time.
 * Fixed the number of connections becoming too low when a ``PooledDB`` was

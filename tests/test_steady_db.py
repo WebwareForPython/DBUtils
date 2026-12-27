@@ -1104,7 +1104,7 @@ def test_with_begin_extension():
 
 
 def test_cancel_transaction():
-    """Check that cancel() ends a transaction started with begin()."""
+    """Check that the connection can still be used after cancel()."""
     db = steady_db_connect(dbapi, database='ok')
     cursor = db.cursor()
     db.begin()
@@ -1633,3 +1633,48 @@ def test_close_cursor_after_failover(dbapi):
     assert second_cursor.valid
     cursor.close()
     assert not second_cursor.valid
+
+
+def test_rollback_when_reopening_fails_but_connection_is_alive():
+    """A transaction that is declared as ended must not stay open.
+
+    Errors that belong to the failures need not mean that the connection
+    has been lost.  If it then cannot be replaced, it stays in use, so
+    the transaction must be rolled back on it.
+    """
+    db = steady_db_connect(dbapi, database='ok')
+    cursor = db.cursor()
+    db.begin()
+    cursor.execute('select test')
+    # no other connection can be opened, e.g. since the limit is reached
+    db._kwargs['database'] = 'error'
+    with pytest.raises(dbapi.OperationalError):
+        cursor.execute('timeout')
+    assert not db._transaction
+    assert db._con.valid
+    assert db._con.session == ['rollback']
+
+
+def test_cancel_does_not_end_transaction():
+    """Cancelling a statement does not end the transaction on the server."""
+    db = steady_db_connect(dbapi, closeable=False)
+    db.begin()
+    db.cancel()
+    assert db._transaction
+    db.close()
+    assert not db._transaction
+    assert db._con.session == ['rollback']
+
+
+def test_rollback_when_cursor_fails_and_reopening_fails_as_well():
+    """Check that the transaction is also ended when getting a cursor fails."""
+    db = steady_db_connect(dbapi, database='ok')
+    db.begin()
+    db._con.valid = False  # getting a cursor will fail
+    rollbacks = []
+    db._con.rollback = lambda: rollbacks.append(db._transaction)
+    db._kwargs['database'] = 'error'
+    with pytest.raises(dbapi.InternalError):
+        db.cursor()
+    assert rollbacks == [True]
+    assert not db._transaction

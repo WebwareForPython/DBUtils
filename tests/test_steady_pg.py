@@ -243,19 +243,20 @@ def test_connection_maxusage():
         j = i % 10 + 1
         assert db._usage == j
         assert db.num_queries == j
-    # inside a transaction the reset is postponed until it has been ended,
-    # so the usage count keeps growing beyond the maximum until then
+    # the connection is also reset when a transaction is started, but then
+    # the reset is postponed until the transaction has been ended, so the
+    # usage count keeps growing beyond the maximum until then
     db.begin()
+    assert db._usage == 1
     for i in range(100):
         r = db.get_tables()
         assert r == 'test'
         assert db.db.status
         if i == 49:
             db.commit()
-        j = i % 10 + 1 if i > 49 else i + 11
+        j = i % 10 + 1 if i > 49 else i + 2
         assert db._usage == j
-        j = 0 if i > 49 else 10
-        assert db.num_queries == j
+        assert db.num_queries == 0
     # a connection that breaks in between is reset early,
     # which also restarts the counting of the uses
     for i in range(10):
@@ -407,18 +408,28 @@ def test_invalid_connection():
 
 @pytest.fixture
 def pg_with_transaction_methods(monkeypatch):
-    """Add the transaction methods that real PyGreSQL connections have."""
-    def transaction_method(name):
-        """Create the transaction method with the given name."""
-        def method(self, sql=None):
-            """Run the given or the default transaction command."""
-            return self.query(sql or name)
+    """Add the transaction methods that real PyGreSQL connections have.
 
-        return method
+    These methods have the same signatures as in the real DB class.
+    """
+    def begin(self, mode=None):
+        """Begin a transaction."""
+        return self.query(f'begin {mode}' if mode else 'begin')
 
-    for name in ('begin', 'end', 'commit', 'rollback'):
-        monkeypatch.setattr(
-            pg.DB, name, transaction_method(name), raising=False)
+    def commit(self):
+        """Commit the current transaction."""
+        return self.query('commit')
+
+    def end(self):
+        """Commit the current transaction."""
+        return self.query('end')
+
+    def rollback(self, name=None):
+        """Roll back the current transaction."""
+        return self.query(f'rollback to {name}' if name else 'rollback')
+
+    for method in (begin, commit, end, rollback):
+        monkeypatch.setattr(pg.DB, method.__name__, method, raising=False)
 
 
 @pytest.mark.usefixtures("pg_with_transaction_methods")
@@ -436,17 +447,47 @@ def test_transaction_methods_of_driver(end):
     assert db.session == ['begin', end]
 
 
-@pytest.mark.usefixtures("pg_with_transaction_methods")
-@pytest.mark.parametrize("end", ["end", "commit", "rollback"])
-def test_transaction_methods_of_driver_with_sql(end):
-    """Check that explicit SQL commands are passed on to the driver."""
+def test_alias_names_for_transaction_methods():
+    """Check that the alias names of PyGreSQL are tracked as well."""
     db = SteadyPgConnection()
-    assert db.begin(f'select sql:{end}') == f'sql:{end}'
+    db.start()
     assert db._transaction
-    assert db.num_queries == 1
-    assert getattr(db, end)(f'select sql:{end}') == f'sql:{end}'
+    db.abort()
     assert not db._transaction
-    assert db.num_queries == 2
+    assert db.session == ['begin', 'rollback']
+
+
+@pytest.mark.usefixtures("pg_with_transaction_methods")
+def test_begin_of_driver_with_mode():
+    """Check that the transaction mode is passed on to the driver."""
+    db = SteadyPgConnection()
+    db.begin('read only')
+    assert db._transaction
+    assert db.session == ['begin read only']
+
+
+@pytest.mark.usefixtures("pg_with_transaction_methods")
+@pytest.mark.parametrize("end", ["end", "commit"])
+def test_commit_with_sql(end):
+    """Check that an explicit SQL command can be used for the commit."""
+    db = SteadyPgConnection()
+    db.begin()
+    getattr(db, end)(f'{end} work')
+    assert not db._transaction
+    assert db.session == ['begin', f'{end} work']
+
+
+@pytest.mark.usefixtures("pg_with_transaction_methods")
+def test_rollback_of_driver_to_savepoint():
+    """Check that the transaction stays open after a partial rollback."""
+    db = SteadyPgConnection()
+    db.begin()
+    db.rollback('sp')
+    assert db._transaction
+    assert db.session == ['begin', 'rollback to sp']
+    db.rollback()
+    assert not db._transaction
+    assert db.session == ['begin', 'rollback to sp', 'rollback']
 
 
 @pytest.mark.parametrize("closeable", [False, True])
@@ -468,3 +509,92 @@ def test_end(closeable, end):
     assert getattr(db, end)(f'select sql:{end}') == f'sql:{end}'
     assert not db._transaction
     assert db.num_queries == 2
+
+
+def test_error_in_transaction_when_connection_is_healthy():
+    """Check that a failed statement does not end the transaction."""
+    db = SteadyPgConnection()
+    db.begin()
+    with pytest.raises(pg.ProgrammingError):
+        db.query('error')
+    # the transaction is still open on the server and must stay marked
+    assert db._transaction
+    assert db.query('select test') == 'test'
+    assert db._transaction
+    db.rollback()
+    assert not db._transaction
+    assert db.session == ['begin', 'rollback']
+
+
+def test_error_in_transaction_when_connection_is_lost():
+    """Check that losing the connection ends the transaction."""
+    db = SteadyPgConnection()
+    db.begin()
+    db._con.db.status = False
+    with pytest.raises(pg.ProgrammingError):
+        db.query('error')
+    assert not db._transaction
+    # so the connection is transparently reset with the next query
+    assert db.query('select test') == 'test'
+    assert db.db.status
+
+
+def test_error_in_transaction_when_connection_is_closed():
+    """Check that a transaction is ended when the connection is gone."""
+    db = SteadyPgConnection()
+    db.begin()
+    db._con.close()
+    with pytest.raises(pg.InternalError):
+        db.query('select test')
+    assert not db._transaction
+    assert db.query('select test') == 'test'
+
+
+def test_no_reset_after_error_in_transaction():
+    """Check that the connection is not reset inside a failed transaction."""
+    db = SteadyPgConnection(2)
+    db.begin()
+    assert db.query('select test') == 'test'
+    with pytest.raises(pg.ProgrammingError):
+        db.query('error')
+    # the usage limit must not replace the connection, since this
+    # would silently continue outside of the transaction
+    for _i in range(5):
+        assert db.query('select test') == 'test'
+    assert db.session == ['begin']
+    assert db._usage == 7
+    db.commit()
+    assert db.query('select test') == 'test'
+    assert db._usage == 1
+
+
+def test_begin_when_connection_is_lost():
+    """Check that a lost connection is reopened when a transaction starts."""
+    db = SteadyPgConnection()
+    query = db._con.query
+    queries = []
+
+    def failing_query(qstr):
+        """Notice the loss of the connection with the first query."""
+        queries.append(qstr)
+        if len(queries) == 1:
+            db._con.db.status = False
+            raise pg.InternalError
+        return query(qstr)
+
+    db._con.query = failing_query
+    db.begin()
+    assert queries == ['begin', 'begin']
+    assert db._transaction
+    assert db.db.status
+    assert db.session == ['begin']
+
+
+def test_begin_when_connection_cannot_be_reopened():
+    """Check that a failing begin still marks the transaction."""
+    db = SteadyPgConnection()
+    db._con.db.valid = False
+    with pytest.raises(pg.InternalError):
+        db.begin()
+    # a failed begin can also mean that a transaction is already open
+    assert db._transaction

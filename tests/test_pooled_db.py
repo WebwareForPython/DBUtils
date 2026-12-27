@@ -1350,10 +1350,12 @@ def test_failed_transaction(dbapi, pool_args):
         cursor.execute('select test')
     # but the connection is usable again afterwards
     cursor.execute('select test')
-    # cancelling the transaction restores the silent reopening as well
+    # cancelling does not end the transaction
     db.begin()
     db.cancel()
     db._con._con.close()
+    with pytest.raises(dbapi.InternalError):
+        cursor.execute('select test')
     cursor.execute('select test')
 
 

@@ -53,7 +53,7 @@ class PgConnection:
     def query(self, qstr):
         if not self.valid:
             raise InternalError
-        if qstr in ('begin', 'end', 'commit', 'rollback'):
+        if qstr.split(None, 1)[0] in ('begin', 'end', 'commit', 'rollback'):
             self.session.append(qstr)
             return None
         if qstr.startswith('select '):

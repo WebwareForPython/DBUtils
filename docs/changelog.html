@@ -13,13 +13,34 @@
 
 <section id="section-1">
 <h2>3.2.1</h2>
-<p>DBUtils 3.2.1 has not been released yet.</p>
+<p>DBUtils 3.2.1 was released on December 27, 2026.</p>
 <p>Changes:</p>
 <ul class="simple">
 <li><p>Support Python version 3.15.</p></li>
 </ul>
+<p>Security fix:</p>
+<ul class="simple">
+<li><p>Fixed <span class="docutils literal">PooledPg</span> and <span class="docutils literal">PersistentPg</span> not rolling back a transaction when
+a statement in it had failed. The next user of the connection then continued
+in the old transaction, so that requests could fail or changes of a failed
+request could be committed. This affects all versions since 1.1. Thanks to
+the F1Security Team HLML (&#64;HLMLSAMDO) for finding and reporting this problem.</p></li>
+</ul>
 <p>Bugfixes:</p>
 <ul class="simple">
+<li><p>Fixed transactions being left open in <span class="docutils literal">PersistentDB</span>, and in <span class="docutils literal">PooledDB</span>
+with <span class="docutils literal">reset=False</span>, when a statement had failed and the connection could
+not be reopened (this problem existed only in version 3.2.0).</p></li>
+<li><p>The <span class="docutils literal">cancel()</span> method of steady DB-API 2 connections does not mark the
+transaction as ended any more, since it only cancels the current statement.
+You still need to call <span class="docutils literal">rollback()</span> afterwards.</p></li>
+<li><p>Transactions of steady PyGreSQL connections are now also tracked when they
+are started with <span class="docutils literal">start()</span> or ended with <span class="docutils literal">abort()</span>.</p></li>
+<li><p>Fixed <span class="docutils literal">PooledPg</span> never reopening lost connections when they were only used
+with explicit transactions.</p></li>
+<li><p>Fixed the <span class="docutils literal">begin()</span>, <span class="docutils literal">end()</span>, <span class="docutils literal">commit()</span> and <span class="docutils literal">rollback()</span> methods of
+steady PyGreSQL connections raising a <span class="docutils literal">TypeError</span> when they were called
+with an argument.</p></li>
 <li><p>Fixed <span class="docutils literal">PooledDB</span> exceeding <span class="docutils literal">maxconnections</span> when shared and dedicated
 connections were used at the same time.</p></li>
 <li><p>Fixed the number of connections becoming too low when a <span class="docutils literal">PooledDB</span> was
