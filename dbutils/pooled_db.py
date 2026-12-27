@@ -288,6 +288,8 @@ class PooledDB:
             mincached = 0
         if maxcached is None:
             maxcached = 0
+        if maxshared is None:
+            maxshared = 0
         if maxconnections is None:
             maxconnections = 0
         if maxcached:
@@ -333,8 +335,11 @@ class PooledDB:
                     while (not self._shared_cache and self._maxconnections
                             and self._connections >= self._maxconnections):
                         self._wait_lock()
-                    if len(self._shared_cache) < self._maxshared:
-                        # shared cache is not full, get a dedicated connection
+                    if len(self._shared_cache) < self._maxshared and (
+                            not self._maxconnections
+                            or self._connections < self._maxconnections):
+                        # shared cache is not full and connection limit is
+                        # not reached, get a dedicated connection
                         try:  # first try to get it from the idle cache
                             con = self._idle_cache.pop(0)
                         except IndexError:  # else get a fresh connection
@@ -416,11 +421,13 @@ class PooledDB:
                 with suppress(Exception):
                     con.close()
             if self._maxshared:  # close all shared connections
+                # Note that these connections are still in use, so they must
+                # not be subtracted from the number of connections here.
+                # This happens as usual when they are returned to the pool.
                 while self._shared_cache:
                     con = self._shared_cache.pop(0).con
                     with suppress(Exception):
                         con.close()
-                    self._connections -= 1
             self._lock.notify_all()
 
     def __del__(self):

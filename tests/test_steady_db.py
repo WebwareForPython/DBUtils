@@ -1081,6 +1081,8 @@ def test_begin_transaction():
     with pytest.raises(dbapi.ProgrammingError):
         cursor.execute('error')
     cursor.close()
+    with pytest.raises(dbapi.InternalError):
+        cursor.execute('select test12')
     cursor.execute('select test12')
     assert cursor.fetchone() == 'test12'
 
@@ -1617,3 +1619,17 @@ def test_invalid_cursor():
         cursor.fetchone  # noqa: B018
     with pytest.raises(InvalidCursorError):
         cursor.execute  # noqa: B018
+
+
+def test_close_cursor_after_failover(dbapi):
+    """Check that a cursor replaced by the failover can still be closed."""
+    con = steady_db_connect(dbapi, database='ok', user='u')
+    cursor = con.cursor()
+    first_cursor = cursor.dbapi_cursor
+    con.dbapi_connection.close()
+    cursor.execute('select test')
+    second_cursor = cursor.dbapi_cursor
+    assert second_cursor is not first_cursor
+    assert second_cursor.valid
+    cursor.close()
+    assert not second_cursor.valid

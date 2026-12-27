@@ -10,6 +10,17 @@ Changes:
 
 * Support Python version 3.15.
 
+Bugfixes:
+
+* Fixed ``PooledDB`` exceeding ``maxconnections`` when shared and dedicated
+  connections were used at the same time.
+* Fixed the number of connections becoming too low when a ``PooledDB`` was
+  closed while shared connections were still in use.
+* Fixed a ``TypeError`` when ``None`` was passed to ``PooledDB`` as
+  ``maxshared`` together with ``maxconnections``.
+* Fixed ``close()`` having no effect on steady cursors after the underlying
+  cursor had been replaced by the failover mechanism.
+
 3.2.0
 =====
 

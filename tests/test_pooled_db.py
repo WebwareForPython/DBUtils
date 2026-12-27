@@ -1648,3 +1648,41 @@ def test_dbapi_connection(dbapi):
     assert con is db._con._con
     cursor = db.cursor()
     assert cursor.dbapi_cursor is cursor._cursor
+
+
+def test_none_as_maxshared(dbapi):
+    """Check that None can be passed as the number of shared connections."""
+    pool = PooledDB(dbapi, 0, 0, None, 1)
+    assert pool._maxshared == 0
+    assert pool._maxconnections == 1
+    with pool.connection() as db:
+        assert not hasattr(db, '_shared_con')
+
+
+def test_close_pool_with_shared_connection_in_use(dbapi):
+    """Check that closing the pool keeps the connection count correct."""
+    pool = PooledDB(dbapi, 0, 0, 1, 1)
+    db = pool.connection()
+    assert pool._connections == 1
+    pool.close()
+    assert pool._connections == 1  # still in use
+    db.close()
+    assert pool._connections == 0
+    db = pool.dedicated_connection()
+    with pytest.raises(TooManyConnectionsError):
+        pool.dedicated_connection()
+    db.close()
+
+
+def test_shared_connections_respect_maxconnections(dbapi):
+    """Check that a shared connection is used when the limit is reached."""
+    pool = PooledDB(dbapi, 0, 0, 2, 2)
+    dedicated = pool.dedicated_connection()
+    shared1 = pool.connection()
+    assert pool._connections == 2
+    shared2 = pool.connection()
+    assert pool._connections == 2
+    assert shared2._con is shared1._con
+    for db in (shared1, shared2, dedicated):
+        db.close()
+    assert pool._connections == 0

@@ -18,6 +18,17 @@
 <ul class="simple">
 <li><p>Support Python version 3.15.</p></li>
 </ul>
+<p>Bugfixes:</p>
+<ul class="simple">
+<li><p>Fixed <span class="docutils literal">PooledDB</span> exceeding <span class="docutils literal">maxconnections</span> when shared and dedicated
+connections were used at the same time.</p></li>
+<li><p>Fixed the number of connections becoming too low when a <span class="docutils literal">PooledDB</span> was
+closed while shared connections were still in use.</p></li>
+<li><p>Fixed a <span class="docutils literal">TypeError</span> when <span class="docutils literal">None</span> was passed to <span class="docutils literal">PooledDB</span> as
+<span class="docutils literal">maxshared</span> together with <span class="docutils literal">maxconnections</span>.</p></li>
+<li><p>Fixed <span class="docutils literal">close()</span> having no effect on steady cursors after the underlying
+cursor had been replaced by the failover mechanism.</p></li>
+</ul>
 </section>
 <section id="section-2">
 <h2>3.2.0</h2>

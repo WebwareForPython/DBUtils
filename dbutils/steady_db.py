@@ -771,6 +771,7 @@ class SteadyDBCursor:
                         else:
                             self.close()
                             self._cursor = cursor2
+                            self._closed = False
                             con._usage += 1
                             return result
                         with suppress(Exception):
@@ -791,6 +792,7 @@ class SteadyDBCursor:
                             con._close()
                             con._store(con2)
                             self._cursor = cursor2
+                            self._closed = False
                             raise error  # raise the original error again
                         error2 = None
                         try:  # try one more time to execute
@@ -815,6 +817,7 @@ class SteadyDBCursor:
                             con._close()
                             con._store(con2)
                             self._cursor = cursor2
+                            self._closed = False
                             con._usage += 1
                             if error2:
                                 raise error2  # raise the other error
