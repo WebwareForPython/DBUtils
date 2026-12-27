@@ -44,14 +44,15 @@
 <ul>
 <li><p><a class="reference internal" href="#controlling-the-failover-mechanism" id="toc-entry-16">Controlling the failover mechanism</a></p></li>
 <li><p><a class="reference internal" href="#checking-connections" id="toc-entry-17">Checking connections</a></p></li>
+<li><p><a class="reference internal" href="#session-settings-and-transactions" id="toc-entry-18">Session settings and transactions</a></p></li>
 </ul>
 </li>
-<li><p><a class="reference internal" href="#notes" id="toc-entry-18">Notes</a></p></li>
-<li><p><a class="reference internal" href="#future" id="toc-entry-19">Future</a></p></li>
-<li><p><a class="reference internal" href="#bug-reports-and-feedback" id="toc-entry-20">Bug reports and feedback</a></p></li>
-<li><p><a class="reference internal" href="#links" id="toc-entry-21">Links</a></p></li>
-<li><p><a class="reference internal" href="#credits" id="toc-entry-22">Credits</a></p></li>
-<li><p><a class="reference internal" href="#copyright-and-license" id="toc-entry-23">Copyright and License</a></p></li>
+<li><p><a class="reference internal" href="#notes" id="toc-entry-19">Notes</a></p></li>
+<li><p><a class="reference internal" href="#future" id="toc-entry-20">Future</a></p></li>
+<li><p><a class="reference internal" href="#bug-reports-and-feedback" id="toc-entry-21">Bug reports and feedback</a></p></li>
+<li><p><a class="reference internal" href="#links" id="toc-entry-22">Links</a></p></li>
+<li><p><a class="reference internal" href="#credits" id="toc-entry-23">Credits</a></p></li>
+<li><p><a class="reference internal" href="#copyright-and-license" id="toc-entry-24">Copyright and License</a></p></li>
 </ul>
 </nav>
 <section id="synopsis">
@@ -259,7 +260,8 @@ connection objects or a DB-API 2 compliant database module</p></li>
 <p>Whenever the limit is reached, the connection will be reset.</p>
 </li>
 <li><p><span class="docutils literal">setsession</span>: an optional list of SQL commands that may serve to
-prepare the session, e.g. <span class="docutils literal">[&quot;set datestyle to german&quot;, <span class="pre">...]</span></span></p></li>
+prepare the session, e.g. <span class="docutils literal">[&quot;set datestyle to german&quot;, <span class="pre">...]</span></span>
+(see the note on <a class="reference internal" href="#session-settings-and-transactions">session settings and transactions</a> below)</p></li>
 <li><p><span class="docutils literal">failures</span>: an optional exception class or a tuple of exception classes
 for which the connection failover mechanism shall be applied,
 if the default (OperationalError, InterfaceError, InternalError)
@@ -345,7 +347,8 @@ connections decreases, but by default an error will be reported.</p>
 the connection is automatically reset (closed and reopened).</p>
 </li>
 <li><p><span class="docutils literal">setsession</span>: an optional list of SQL commands that may serve to
-prepare the session, e.g. <span class="docutils literal">[&quot;set datestyle to german&quot;, <span class="pre">...]</span></span></p></li>
+prepare the session, e.g. <span class="docutils literal">[&quot;set datestyle to german&quot;, <span class="pre">...]</span></span>
+(see the note on <a class="reference internal" href="#session-settings-and-transactions">session settings and transactions</a> below)</p></li>
 <li><p><span class="docutils literal">reset</span>: how connections should be reset when returned to the pool
 (<span class="docutils literal">False</span> or <span class="docutils literal">None</span> to rollback transactions started with <span class="docutils literal">begin()</span>,
 the default value <span class="docutils literal">True</span> always issues a rollback for safety's sake)</p></li>
@@ -537,6 +540,34 @@ you really need it. Also keep in mind that an SQL statement executed for
 checking a connection can start a transaction on the database server
 when the connection does not run in autocommit mode.</p>
 </aside>
+</section>
+<section id="session-settings-and-transactions">
+<h3>Session settings and transactions</h3>
+<p>The SQL commands passed as <span class="docutils literal">setsession</span> are currently not committed. This
+matters if the database adapter starts transactions implicitly and the database
+treats session settings as part of the transaction, as PostgreSQL does. In this
+case, the settings are lost with the next rollback. Since <span class="docutils literal">PooledDB</span> by
+default issues a rollback whenever a connection is returned to the pool, they
+may even be lost before the connection is used for the first time.</p>
+<p>To make the settings permanent, use a function as <span class="docutils literal">creator</span> that prepares
+the session and then calls the <span class="docutils literal">commit()</span> method of the connection:</p>
+<pre class="literal-block">def connect():
+    con = psycopg2.connect(database='mydb')
+    with con.cursor() as cursor:
+        cursor.execute(&quot;set time zone 'UTC'&quot;)
+    con.commit()
+    return con
+
+pool = PooledDB(connect, 5)</pre>
+<aside class="admonition warning">
+<p class="admonition-title">Warning</p>
+<p>Do not add <span class="docutils literal">&quot;commit&quot;</span> as an SQL command to <span class="docutils literal">setsession</span> instead. Some
+database adapters such as psycopg2 and pgdb do not notice that the
+transaction has been ended this way. The following statements are then
+committed immediately and cannot be rolled back.</p>
+</aside>
+<p>This will be changed in DBUtils 3.3, where the settings made with
+<span class="docutils literal">setsession</span> will be committed automatically.</p>
 </section>
 </section>
 <section id="notes">

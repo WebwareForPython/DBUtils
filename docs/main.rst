@@ -245,6 +245,7 @@ of ``PersistentDB``, passing the following parameters:
 
 * ``setsession``: an optional list of SQL commands that may serve to
   prepare the session, e.g. ``["set datestyle to german", ...]``
+  (see the note on `session settings and transactions`_ below)
 
 * ``failures``: an optional exception class or a tuple of exception classes
   for which the connection failover mechanism shall be applied,
@@ -349,6 +350,7 @@ following parameters:
 
 * ``setsession``: an optional list of SQL commands that may serve to
   prepare the session, e.g. ``["set datestyle to german", ...]``
+  (see the note on `session settings and transactions`_ below)
 
 * ``reset``: how connections should be reset when returned to the pool
   (``False`` or ``None`` to rollback transactions started with ``begin()``,
@@ -574,6 +576,37 @@ integer value and the SQL statement or the callable::
     you really need it. Also keep in mind that an SQL statement executed for
     checking a connection can start a transaction on the database server
     when the connection does not run in autocommit mode.
+
+
+Session settings and transactions
+---------------------------------
+The SQL commands passed as ``setsession`` are currently not committed. This
+matters if the database adapter starts transactions implicitly and the database
+treats session settings as part of the transaction, as PostgreSQL does. In this
+case, the settings are lost with the next rollback. Since ``PooledDB`` by
+default issues a rollback whenever a connection is returned to the pool, they
+may even be lost before the connection is used for the first time.
+
+To make the settings permanent, use a function as ``creator`` that prepares
+the session and then calls the ``commit()`` method of the connection::
+
+    def connect():
+        con = psycopg2.connect(database='mydb')
+        with con.cursor() as cursor:
+            cursor.execute("set time zone 'UTC'")
+        con.commit()
+        return con
+
+    pool = PooledDB(connect, 5)
+
+.. warning::
+    Do not add ``"commit"`` as an SQL command to ``setsession`` instead. Some
+    database adapters such as psycopg2 and pgdb do not notice that the
+    transaction has been ended this way. The following statements are then
+    committed immediately and cannot be rolled back.
+
+This will be changed in DBUtils 3.3, where the settings made with
+``setsession`` will be committed automatically.
 
 
 Notes

@@ -266,6 +266,7 @@ Parameter angeben müssen:
 
 * ``setsession``: eine optionale Liste von SQL-Befehlen zur Initialisierung
   der Datenbanksitzung, z.B. ``["set datestyle to german", ...]``
+  (siehe den Hinweis zu `Sitzungseinstellungen und Transaktionen`_ unten)
 
 * ``failures``: eine optionale Exception-Klasse oder ein Tupel von Exceptions,
   bei denen die Ausfallsicherung zum Tragen kommen soll, falls die Vorgabe
@@ -383,6 +384,7 @@ Parameter angeben müssen:
 
 * ``setsession``: eine optionale Liste von SQL-Befehlen zur Initialisierung
   der Datenbanksitzung, z.B. ``["set datestyle to german", ...]``
+  (siehe den Hinweis zu `Sitzungseinstellungen und Transaktionen`_ unten)
 
 * ``reset``: wie Verbindungen zurückgesetzt werden sollen, bevor sie wieder
   in den Verbindungspool zurückgegeben werden (``False`` oder ``None``
@@ -628,6 +630,39 @@ ganzzahligen Wert und dem SQL-Befehl oder der Funktion an::
     oder ``ping=7`` kombinieren sollten. Bedenken Sie außerdem, dass ein zur
     Prüfung ausgeführter SQL-Befehl eine Transaktion auf dem Datenbankserver
     starten kann, wenn die Verbindung nicht im Autocommit-Modus läuft.
+
+
+Sitzungseinstellungen und Transaktionen
+---------------------------------------
+Die als ``setsession`` übergebenen SQL-Befehle werden derzeit nicht mit einem
+Commit abgeschlossen. Das ist von Bedeutung, wenn das Datenbankadapter-Modul
+implizit Transaktionen startet und die Datenbank Sitzungseinstellungen als Teil
+der Transaktion behandelt, wie es bei PostgreSQL der Fall ist. Dann gehen die
+Einstellungen beim nächsten Rollback verloren. Da ``PooledDB`` standardmäßig
+bei jeder Rückgabe einer Verbindung an den Pool einen Rollback ausführt, kann
+dies sogar schon vor der ersten Verwendung der Verbindung geschehen.
+
+Um die Einstellungen dauerhaft zu machen, verwenden Sie als ``creator`` eine
+Funktion, die die Sitzung vorbereitet und dann die Methode ``commit()`` der
+Verbindung aufruft::
+
+    def connect():
+        con = psycopg2.connect(database='meinedb')
+        with con.cursor() as cursor:
+            cursor.execute("set time zone 'UTC'")
+        con.commit()
+        return con
+
+    pool = PooledDB(connect, 5)
+
+.. warning::
+    Fügen Sie stattdessen nicht ``"commit"`` als SQL-Befehl zu ``setsession``
+    hinzu. Manche Datenbankadapter wie psycopg2 und pgdb bemerken nicht, dass
+    die Transaktion auf diese Weise beendet wurde. Die folgenden Befehle werden
+    dann sofort festgeschrieben und können nicht zurückgerollt werden.
+
+Dies wird in DBUtils 3.3 geändert, so dass die mit ``setsession`` gemachten
+Einstellungen dann automatisch festgeschrieben werden.
 
 
 Anmerkungen
