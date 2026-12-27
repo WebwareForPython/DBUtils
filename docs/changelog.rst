@@ -1,6 +1,15 @@
 Changelog for DBUtils
 +++++++++++++++++++++
 
+3.2.1
+=====
+
+DBUtils 3.2.1 has not been released yet.
+
+Changes:
+
+* Support Python version 3.15.
+
 3.2.0
 =====
 

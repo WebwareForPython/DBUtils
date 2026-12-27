@@ -1,7 +1,7 @@
 DBUtils User's Guide
 ++++++++++++++++++++
 
-:Version: 3.2.0
+:Version: 3.2.1
 :Translations: English | German_
 
 .. _German: main.de.html
@@ -93,7 +93,7 @@ It is even easier to download and install the package in one go using `pip`_::
 Requirements
 ============
 
-DBUtils supports Python_ versions 3.7 to 3.14.
+DBUtils supports Python_ versions 3.7 to 3.15.
 
 The modules in the classic PyGreSQL variant need PyGreSQL_ version 4.0
 or above, while the modules in the universal DB-API 2 variant run with

@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
+        python: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
 
     steps:
       - uses: actions/checkout@v7
@@ -21,5 +21,31 @@ jobs:
 
       - run: tox -e py
 
-      - if: matrix.python == 3.14
+      - if: matrix.python == 3.15
         run: TOXENV=ruff,manifest,docs,spell tox
+
+  # Python versions that are not provided by newer Ubuntu versions
+  # and partly not supported by the current build tools any more
+  test-legacy:
+    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        python: ['3.7', '3.8', '3.9']
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build wheel with the Python version of the system
+        run: pipx run --spec build pyproject-build --wheel
+
+      - name: Remove sources to make sure that the wheel is tested
+        run: rm -r dbutils
+
+      - name: Setup Python ${{ matrix.python }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+
+      - run: pip install dist/*.whl pytest
+
+      - run: pytest
