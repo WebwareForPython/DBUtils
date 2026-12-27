@@ -2,7 +2,7 @@
 <html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="generator" content="Docutils 0.23: https://docutils.sourceforge.io/" />
+<meta name="generator" content="Docutils 0.23.2: https://docutils.sourceforge.io/" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Changelog for DBUtils</title>
 <link rel="stylesheet" href="doc.css" type="text/css" />
@@ -12,6 +12,46 @@
 <h1 class="title">Changelog for DBUtils</h1>
 
 <section id="section-1">
+<h2>3.2.1</h2>
+<p>DBUtils 3.2.1 was released on December 27, 2026.</p>
+<p>Changes:</p>
+<ul class="simple">
+<li><p>Support Python version 3.15.</p></li>
+</ul>
+<p>Security fix:</p>
+<ul class="simple">
+<li><p>Fixed <span class="docutils literal">PooledPg</span> and <span class="docutils literal">PersistentPg</span> not rolling back a transaction when
+a statement in it had failed. The next user of the connection then continued
+in the old transaction, so that requests could fail or changes of a failed
+request could be committed. This affects all versions since 1.1. Thanks to
+the F1Security Team HLML (&#64;HLMLSAMDO) for finding and reporting this problem.</p></li>
+</ul>
+<p>Bugfixes:</p>
+<ul class="simple">
+<li><p>Fixed transactions being left open in <span class="docutils literal">PersistentDB</span>, and in <span class="docutils literal">PooledDB</span>
+with <span class="docutils literal">reset=False</span>, when a statement had failed and the connection could
+not be reopened (this problem existed only in version 3.2.0).</p></li>
+<li><p>The <span class="docutils literal">cancel()</span> method of steady DB-API 2 connections does not mark the
+transaction as ended any more, since it only cancels the current statement.
+You still need to call <span class="docutils literal">rollback()</span> afterwards.</p></li>
+<li><p>Transactions of steady PyGreSQL connections are now also tracked when they
+are started with <span class="docutils literal">start()</span> or ended with <span class="docutils literal">abort()</span>.</p></li>
+<li><p>Fixed <span class="docutils literal">PooledPg</span> never reopening lost connections when they were only used
+with explicit transactions.</p></li>
+<li><p>Fixed the <span class="docutils literal">begin()</span>, <span class="docutils literal">end()</span>, <span class="docutils literal">commit()</span> and <span class="docutils literal">rollback()</span> methods of
+steady PyGreSQL connections raising a <span class="docutils literal">TypeError</span> when they were called
+with an argument.</p></li>
+<li><p>Fixed <span class="docutils literal">PooledDB</span> exceeding <span class="docutils literal">maxconnections</span> when shared and dedicated
+connections were used at the same time.</p></li>
+<li><p>Fixed the number of connections becoming too low when a <span class="docutils literal">PooledDB</span> was
+closed while shared connections were still in use.</p></li>
+<li><p>Fixed a <span class="docutils literal">TypeError</span> when <span class="docutils literal">None</span> was passed to <span class="docutils literal">PooledDB</span> as
+<span class="docutils literal">maxshared</span> together with <span class="docutils literal">maxconnections</span>.</p></li>
+<li><p>Fixed <span class="docutils literal">close()</span> having no effect on steady cursors after the underlying
+cursor had been replaced by the failover mechanism.</p></li>
+</ul>
+</section>
+<section id="section-2">
 <h2>3.2.0</h2>
 <p>DBUtils 3.2.0 was released on August 21, 2026.</p>
 <p>Changes:</p>
@@ -57,7 +97,7 @@ be established, so that every failed attempt permanently reduced the number
 of connections the pool was willing to hand out.</p></li>
 </ul>
 </section>
-<section id="section-2">
+<section id="section-3">
 <h2>3.1.2</h2>
 <p>DBUtils 3.1.2 was released on September 7, 2025.</p>
 <p>Changes:</p>
@@ -65,7 +105,7 @@ of connections the pool was willing to hand out.</p></li>
 <li><p>Support Python version 3.14.</p></li>
 </ul>
 </section>
-<section id="section-3">
+<section id="section-4">
 <h2>3.1.1</h2>
 <p>DBUtils 3.1.1 was released on June 4, 2025.</p>
 <p>Changes:</p>
@@ -73,7 +113,7 @@ of connections the pool was willing to hand out.</p></li>
 <li><p>Support Python version 3.13.</p></li>
 </ul>
 </section>
-<section id="section-4">
+<section id="section-5">
 <h2>3.1.0</h2>
 <p>DBUtils 3.1.0 was released on March 17, 2024.</p>
 <p>Changes:</p>
@@ -82,7 +122,7 @@ of connections the pool was willing to hand out.</p></li>
 <li><p>Various small internal improvements and modernizations.</p></li>
 </ul>
 </section>
-<section id="section-5">
+<section id="section-6">
 <h2>3.0.3</h2>
 <p>DBUtils 3.0.3 was released on April 27, 2023.</p>
 <p>Changes:</p>
@@ -92,19 +132,19 @@ of connections the pool was willing to hand out.</p></li>
 <li><p>Minor fixes and section an advanced usage in docs.</p></li>
 </ul>
 </section>
-<section id="section-6">
+<section id="section-7">
 <h2>3.0.2</h2>
 <p>DBUtils 3.0.2 was released on January 14, 2022.</p>
 <p>The optional iterator protocol on cursors is now supported.</p>
 </section>
-<section id="section-7">
+<section id="section-8">
 <h2>3.0.1</h2>
 <p>DBUtils 3.0.1 was released on December 22, 2021.</p>
 <p>It includes <span class="docutils literal">InterfaceError</span> to the default list of exceptions
 for which the connection failover mechanism is applied.
 You can override this with the <span class="docutils literal">failures</span> parameter.</p>
 </section>
-<section id="section-8">
+<section id="section-9">
 <h2>3.0.0</h2>
 <p>DBUtils 3.0.0 was released on November 26, 2021.</p>
 <p>It is intended to be used with Python versions 3.6 to 3.10.</p>
@@ -113,7 +153,7 @@ You can override this with the <span class="docutils literal">failures</span> pa
 <li><p>Cease support for Python 2 and 3.5, minor optimizations.</p></li>
 </ul>
 </section>
-<section id="section-9">
+<section id="section-10">
 <h2>2.0.3</h2>
 <p>DBUtils 2.0.3 was released on November 26, 2021.</p>
 <p>Changes:</p>
@@ -121,7 +161,7 @@ You can override this with the <span class="docutils literal">failures</span> pa
 <li><p>Support Python version 3.10.</p></li>
 </ul>
 </section>
-<section id="section-10">
+<section id="section-11">
 <h2>2.0.2</h2>
 <p>DBUtils 2.0.2 was released on June 8, 2021.</p>
 <p>Changes:</p>
@@ -129,7 +169,7 @@ You can override this with the <span class="docutils literal">failures</span> pa
 <li><p>Allow using context managers for pooled connections.</p></li>
 </ul>
 </section>
-<section id="section-11">
+<section id="section-12">
 <h2>2.0.1</h2>
 <p>DBUtils 2.0.1 was released on April 8, 2021.</p>
 <p>Changes:</p>
@@ -137,7 +177,7 @@ You can override this with the <span class="docutils literal">failures</span> pa
 <li><p>Avoid &quot;name Exception is not defined&quot; when exiting.</p></li>
 </ul>
 </section>
-<section id="section-12">
+<section id="section-13">
 <h2>2.0</h2>
 <p>DBUtils 2.0 was released on September 26, 2020.</p>
 <p>It is intended to be used with Python versions 2.7 and 3.5 to 3.9.</p>
@@ -153,7 +193,7 @@ Particularly, you need to import <span class="docutils literal">dbutils</span> i
 <li><p>This changelog has been compiled from the former release notes.</p></li>
 </ul>
 </section>
-<section id="section-13">
+<section id="section-14">
 <h2>1.4</h2>
 <p>DBUtils 1.4 was released on September 26, 2020.</p>
 <p>It is intended to be used with Python versions 2.7 and 3.5 to 3.9.</p>
@@ -164,7 +204,7 @@ Particularly, you need to import <span class="docutils literal">dbutils</span> i
 inside a transaction.</p></li>
 </ul>
 </section>
-<section id="section-14">
+<section id="section-15">
 <h2>1.3</h2>
 <p>DBUtils 1.3 was released on March 3, 2018.</p>
 <p>It is intended to be used with Python versions 2.6, 2.7 and 3.4 to 3.7.</p>
@@ -173,12 +213,12 @@ inside a transaction.</p></li>
 <li><p>This version now supports context handlers for connections and cursors.</p></li>
 </ul>
 </section>
-<section id="section-15">
+<section id="section-16">
 <h2>1.2</h2>
 <p>DBUtils 1.2 was released on February 5, 2017.</p>
 <p>It is intended to be used with Python versions 2.6, 2.7 and 3.0 to 3.6.</p>
 </section>
-<section id="section-16">
+<section id="section-17">
 <h2>1.1.1</h2>
 <p>DBUtils 1.1.1 was released on February 4, 2017.</p>
 <p>It is intended to be used with Python versions 2.3 to 2.7.</p>
@@ -192,7 +232,7 @@ inside a transaction.</p></li>
 <li><p>Fixed a problem when running under Jython (reported by Vitaly Kruglikov).</p></li>
 </ul>
 </section>
-<section id="section-17">
+<section id="section-18">
 <h2>1.1</h2>
 <p>DBUtils 1.1 was released on August 14, 2011.</p>
 <p>Improvements:</p>
@@ -221,7 +261,7 @@ connections are reset before being put back into the pool.</p></li>
 <li><p>Fixed some minor issues with the <span class="docutils literal">DBUtilsExample</span> for Webware.</p></li>
 </ul>
 </section>
-<section id="section-18">
+<section id="section-19">
 <h2>1.0</h2>
 <p>DBUtils 1.0 was released on November 29, 2008.</p>
 <p>It is intended to be used with Python versions 2.2 to 2.6.</p>
@@ -254,7 +294,7 @@ connection creator function is specified. This had not worked before with
 the MySQLdb module (problem reported by Gregory Pinero).</p></li>
 </ul>
 </section>
-<section id="section-19">
+<section id="section-20">
 <h2>0.9.4</h2>
 <p>DBUtils 0.9.4 was released on July 7, 2007.</p>
 <p>This release fixes a problem in the destructor code and has been supplemented
@@ -263,7 +303,7 @@ with a German User's Guide.</p>
 in the last release, since you can now pass custom creator functions
 for database connections instead of DB-API 2 modules.</p>
 </section>
-<section id="section-20">
+<section id="section-21">
 <h2>0.9.3</h2>
 <p>DBUtils 0.9.3 was released on May 21, 2007.</p>
 <p>Changes:</p>
@@ -278,7 +318,7 @@ These can now be used as the first parameter instead of an DB-API module
 Added Chinese translation of the User's Guide, kindly contributed by gashero.</p></li>
 </ul>
 </section>
-<section id="section-21">
+<section id="section-22">
 <h2>0.9.2</h2>
 <p>DBUtils 0.9.2 was released on September 22, 2006.</p>
 <p>It is intended to be used with Python versions 2.2 to 2.5.</p>
@@ -288,7 +328,7 @@ Added Chinese translation of the User's Guide, kindly contributed by gashero.</p
 storage engine. Accordingly, renamed <span class="docutils literal">SolidPg</span> to <span class="docutils literal">SteadyPg</span>.</p></li>
 </ul>
 </section>
-<section id="section-22">
+<section id="section-23">
 <h2>0.9.1</h2>
 <p>DBUtils 0.9.1 was released on May 8, 2006.</p>
 <p>It is intended to be used with Python versions 2.2 to 2.4.</p>
@@ -302,7 +342,7 @@ to specify cursor classes. (Suggested by Michael Palmer.)</p></li>
 <li><p>Improved the documentation and added a User's Guide.</p></li>
 </ul>
 </section>
-<section id="section-23">
+<section id="section-24">
 <h2>0.8.1 - 2005-09-13</h2>
 <p>DBUtils 0.8.1 was released on September 13, 2005.</p>
 <p>It is intended to be used with Python versions 2.0 to 2.4.</p>
