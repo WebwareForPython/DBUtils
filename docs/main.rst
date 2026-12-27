@@ -675,7 +675,7 @@ Credits
 Copyright and License
 =====================
 
-Copyright © 2005-2025 by Christoph Zwerschke.
+Copyright © 2005-2026 by Christoph Zwerschke.
 All Rights Reserved.
 
 DBUtils is free and open source software,

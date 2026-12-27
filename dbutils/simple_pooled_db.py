@@ -50,7 +50,7 @@ after which they should be automatically closed and reopened.
 allowing for both shareable and non-shareable connections.
 
 Please note that these and other ideas have been already
-implemented in in PooledDB, a more sophisticated version
+implemented in PooledDB, a more sophisticated version
 of SimplePooledDB.  You might also consider using PersistentDB
 instead for thread-affine persistent database connections.
 SimplePooledDB may still serve as a very simple reference

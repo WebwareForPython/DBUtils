@@ -50,7 +50,7 @@ after which they should be automatically closed and reopened.
 * Prefer or enforce thread affinity for the connections.
 
 Please note that these and other ideas have been already
-implemented in in PooledPg, a more sophisticated version
+implemented in PooledPg, a more sophisticated version
 of SimplePooledPg.  You might also consider using PersistentPg
 instead for thread-affine persistent PyGreSQL connections.
 SimplePooledPg may still serve as a very simple reference
