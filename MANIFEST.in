@@ -2,6 +2,7 @@ include MANIFEST.in
 
 include LICENSE
 include README.md
+include SECURITY.md
 
 include .bumpversion.cfg
 include pyproject.toml
