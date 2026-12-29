@@ -14,8 +14,11 @@ Bugfixes:
   pools with shared connections (``maxshared``). Thanks to William L (@liywjl)
   for reporting this problem (#59).
 * Threads waiting for a shared connection of a ``PooledDB`` are now woken up
-  as soon as the transaction on it has ended. Before, they had to wait until
-  a connection was returned to the pool.
+  when another thread calls ``commit()`` or ``rollback()`` on it, even if that
+  thread keeps the connection open.
+* Fixed threads waiting for a dedicated connection of a ``PooledDB`` not being
+  woken up when a connection was returned to the pool while other threads were
+  waiting for a shared connection.
 
 3.2.1
 =====

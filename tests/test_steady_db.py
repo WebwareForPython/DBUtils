@@ -1751,3 +1751,33 @@ def test_transaction_ends_when_failover_is_interrupted(method, interrupted):
     assert not db._transaction
     # the new connection is used if it could already be created
     assert (db._con is con) == (interrupted == 'create')
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+def test_other_transaction_ends_just_before_begin(method):
+    """Check that a transaction is marked when another one has just ended."""
+    db = steady_db_connect(dbapi)
+    # simulate that another thread using the same connection ends a
+    # transaction right before the new one is started by the driver
+    db._con.begin = getattr(db, method)
+    db.begin()
+    assert db._transaction
+    db.rollback()
+    assert not db._transaction
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+def test_transaction_ending_in_two_threads(method):
+    """Check that a transaction has only ended when all threads are done."""
+    db = steady_db_connect(dbapi)
+    states = []
+
+    def end_twice():
+        setattr(db._con, method, lambda: states.append(db._transaction))
+        getattr(db, method)()  # as if called in another thread
+        states.append(db._transaction)
+
+    setattr(db._con, method, end_twice)
+    getattr(db, method)()
+    assert states == [True, True]
+    assert not db._transaction

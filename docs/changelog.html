@@ -22,8 +22,11 @@ another thread could then be lost or committed by mistake. This affects only
 pools with shared connections (<span class="docutils literal">maxshared</span>). Thanks to William L (&#64;liywjl)
 for reporting this problem (#59).</p></li>
 <li><p>Threads waiting for a shared connection of a <span class="docutils literal">PooledDB</span> are now woken up
-as soon as the transaction on it has ended. Before, they had to wait until
-a connection was returned to the pool.</p></li>
+when another thread calls <span class="docutils literal">commit()</span> or <span class="docutils literal">rollback()</span> on it, even if that
+thread keeps the connection open.</p></li>
+<li><p>Fixed threads waiting for a dedicated connection of a <span class="docutils literal">PooledDB</span> not being
+woken up when a connection was returned to the pool while other threads were
+waiting for a shared connection.</p></li>
 </ul>
 </section>
 <section id="section-2">

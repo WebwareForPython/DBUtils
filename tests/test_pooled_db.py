@@ -10,8 +10,10 @@ Copyright and credit info:
 * This test was contributed by Christoph Zwerschke
 """
 
+import sqlite3
 from queue import Empty, Queue
 from threading import Event, Thread
+from time import sleep
 
 import pytest
 
@@ -1490,6 +1492,207 @@ def test_end_transaction_on_closed_shared_connection(dbapi, method):
     db.close()
     with pytest.raises(InvalidConnectionError):
         getattr(db, method)()
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+@pytest.mark.parametrize("already_shared", [False, True])
+def test_begin_while_other_transaction_is_ending(
+        dbapi, method, already_shared):
+    """Check that ending a transaction does not end a newer one."""
+    pool = PooledDB(dbapi, maxshared=1, maxconnections=1, blocking=True)
+    is_waiting = signal_waiting(pool)
+    db1 = pool.connection()
+    con = db1._con
+    db2 = pool.connection() if already_shared else None
+    is_ending, may_end, has_begun = Event(), Event(), Event()
+
+    def end_slowly():
+        is_ending.set()
+        may_end.wait(5)
+
+    setattr(con._con, method, end_slowly)
+    dbs = [db2]
+
+    def begin():
+        if not already_shared:
+            dbs[0] = pool.connection()
+        dbs[0].begin()
+        has_begun.set()
+
+    # the first thread ends a transaction without having called begin()
+    ending = Thread(target=getattr(db1, method), daemon=True)
+    ending.start()
+    assert is_ending.wait(5)
+    beginning = Thread(target=begin, daemon=True)
+    beginning.start()
+    if already_shared:
+        assert has_begun.wait(5)
+    else:  # must wait until the connection can be shared
+        assert is_waiting.wait(5)
+        assert not has_begun.is_set()
+    may_end.set()
+    ending.join(5)
+    beginning.join(5)
+    assert not ending.is_alive()
+    assert not beginning.is_alive()
+    assert dbs[0]._con is con
+    # the transaction of the second thread is still protected
+    assert con._transaction
+    pool._blocking = False
+    with pytest.raises(TooManyConnectionsError):
+        pool.connection()
+    delattr(con._con, method)
+    dbs[0].rollback()
+    assert not con._transaction
+    assert pool.connection()._con is con
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+def test_transaction_ends_just_before_waiting(dbapi, method):
+    """Check that a thread does not wait when a transaction has just ended."""
+    pool = PooledDB(dbapi, maxshared=1, maxconnections=1)
+    db = pool.connection()
+    db.begin()
+    wait_for_transaction = pool._wait_for_transaction
+
+    def end_transaction_and_wait():
+        # nobody is notified, since no thread is known to be waiting yet
+        getattr(db, method)()
+        wait_for_transaction()
+
+    pool._wait_for_transaction = end_transaction_and_wait
+    # this would raise an error if it tried to wait
+    assert pool.connection()._con is db._con
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+def test_end_transaction_while_pool_is_locked(dbapi, method):
+    """Check that ending a transaction does not wait for the pool."""
+    is_connecting, may_connect = Event(), Event()
+
+    def creator():
+        if db:  # the second connection is established slowly
+            is_connecting.set()
+            may_connect.wait(5)
+        return dbapi.connect()
+
+    creator.dbapi = dbapi
+    db = None
+    pool = PooledDB(creator, maxshared=1)
+    db = pool.connection()
+    db.begin()
+    connecting = Thread(target=pool.dedicated_connection, daemon=True)
+    connecting.start()
+    assert is_connecting.wait(5)
+    ending = Thread(target=getattr(db, method), daemon=True)
+    ending.start()
+    ending.join(2)
+    has_ended = not ending.is_alive()
+    may_connect.set()
+    connecting.join(5)
+    assert has_ended
+    assert not db._con._transaction
+
+
+def test_returned_connection_wakes_up_the_right_thread(dbapi):
+    """Check that a thread is woken up that can use the connection."""
+    pool = PooledDB(dbapi, maxshared=1, maxconnections=2, blocking=True)
+    is_waiting = signal_waiting(pool)
+    shared = pool.connection()
+    shared.begin()
+    dedicated = pool.dedicated_connection()
+    got_shared, got_dedicated = [], []
+    threads = []
+    # the first thread waits for the end of the transaction,
+    # the second one waits until any connection has been returned
+    for shareable, got in ((True, got_shared), (False, got_dedicated)):
+        is_waiting.clear()
+        thread = Thread(
+            target=lambda shareable=shareable, got=got: got.append(
+                pool.connection(shareable)), daemon=True)
+        thread.start()
+        assert is_waiting.wait(5)
+        threads.append(thread)
+    # the first thread cannot use this connection, but the second one can
+    dedicated.close()
+    threads[1].join(2)
+    assert not threads[1].is_alive()
+    assert got_dedicated
+    assert not got_shared
+    shared.commit()
+    threads[0].join(5)
+    assert not threads[0].is_alive()
+    assert got_shared[0]._con is shared._con
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+def test_transactions_with_slow_sqlite(tmp_path, method):
+    """Check with a real database that transactions are kept separate."""
+    is_ending = Event()
+    is_slow = True
+
+    class SlowConnection(sqlite3.Connection):
+        """A connection where ending the first transaction takes a while."""
+
+    def end_slowly(self):
+        nonlocal is_slow
+        if is_slow:
+            is_slow = False
+            is_ending.set()
+            sleep(0.2)
+        getattr(sqlite3.Connection, method)(self)
+
+    setattr(SlowConnection, method, end_slowly)
+    path = str(tmp_path / 'test.db')
+    con = sqlite3.connect(path)
+    con.execute("create table names (name text)")
+    con.close()
+
+    class Creator:
+        """The sqlite3 module as thread-safe as it usually is."""
+
+        threadsafety = 3
+        dbapi = sqlite3
+
+        @staticmethod
+        def connect(*args, **kwargs):
+            return sqlite3.connect(*args, **kwargs)
+
+    pool = PooledDB(
+        Creator, maxshared=1, maxconnections=1, blocking=True, reset=False,
+        database=path, check_same_thread=False, factory=SlowConnection)
+    errors = []
+
+    def insert(name, end, wait):
+        try:
+            if wait:
+                assert is_ending.wait(5)
+            db = pool.connection()
+            db.begin()
+            db.cursor().execute("insert into names values (?)", (name,))
+            if wait:
+                sleep(0.4)  # until the other transaction has ended
+            getattr(db, end)()
+            db.close()
+        except Exception as error:
+            errors.append(error)
+
+    other = 'rollback' if method == 'commit' else 'commit'
+    threads = [
+        Thread(target=insert, args=args, daemon=True)
+        for args in (('first', method, False), ('second', other, True))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+        assert not thread.is_alive()
+    assert not errors
+    pool.close()
+    con = sqlite3.connect(path)
+    names = [name for name, in con.execute("select name from names")]
+    con.close()
+    # only the changes that have been committed are stored
+    assert names == ['first' if method == 'commit' else 'second']
 
 
 def test_shared_in_transaction_becoming_idle(dbapi):

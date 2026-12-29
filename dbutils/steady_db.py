@@ -91,6 +91,7 @@ Licensed under the MIT license.
 
 import sys
 from contextlib import contextmanager, suppress
+from threading import Lock
 
 from . import __version__
 
@@ -200,6 +201,12 @@ class SteadyDBConnection:
         # basic initialization to make finalizer work
         self._con = None
         self._closed = True
+        # state of the transaction, needed by the finalizer as well
+        self._transaction = False  # whether in a transaction (or ending it)
+        self._transaction_lock = Lock()  # protects this state
+        self._begun = 0  # number of transactions that have been started
+        self._ended = 0  # the last of these that has been ended
+        self._ending = 0  # number of threads that are ending a transaction
         # proper initialization of the connection
         try:
             self._creator = creator.connect
@@ -380,11 +387,21 @@ class SteadyDBConnection:
 
     def _store(self, con):
         """Store a database connection for subsequent use."""
-        self._con = con
-        self._closed = False
-        self._usage = 0
-        # must come last, since PooledDB can then share the connection
-        self._transaction = False
+        with self._transaction_lock:
+            self._con = con
+            self._closed = False
+            self._usage = 0
+            self._ended = self._begun
+            # must come last, since PooledDB can then share the connection
+            self._transaction = self._ending > 0
+
+    def _replace(self, con):
+        """Replace the database connection with the given one."""
+        try:
+            with suppress(Exception):
+                self._con.close()
+        finally:
+            self._store(con)
 
     def _close(self):
         """Close the tough connection.
@@ -395,8 +412,10 @@ class SteadyDBConnection:
         if not self._closed:
             with suppress(Exception):
                 self._con.close()
-            self._transaction = False
-            self._closed = True
+            with self._transaction_lock:
+                self._ended = self._begun
+                self._transaction = self._ending > 0
+                self._closed = True
 
     def _reset(self, force=False):
         """Reset a tough connection.
@@ -445,8 +464,7 @@ class SteadyDBConnection:
                 except Exception:  # noqa: S110
                     pass
                 else:
-                    self._close()
-                    self._store(con)
+                    self._replace(con)
                     alive = True
             return alive
         return None
@@ -507,45 +525,61 @@ class SteadyDBConnection:
         If the underlying driver supports this method, it will be called
         with the given parameters (e.g. for distributed transactions).
         """
-        self._transaction = True
+        self._mark_begun()
         try:
             begin = self._con.begin
         except AttributeError:
             pass
         else:
             begin(*args, **kwargs)
+            # mark it again, in case another thread that already shares the
+            # connection has ended a transaction before this one was started
+            self._mark_begun()
 
-    def _end_transaction(self, method):
-        """End a transaction with the given method of the connection.
+    def _mark_begun(self):
+        """Mark the connection as being in a new transaction."""
+        with self._transaction_lock:
+            self._begun += 1
+            self._transaction = True
+
+    @contextmanager
+    def _ending_transaction(self):
+        """End the current transaction inside this context.
 
         The connection stays marked as being in a transaction until the
-        method has finished.  Otherwise, PooledDB could already share it with
-        other threads while the transaction is still being ended.
+        context is left.  Otherwise, PooledDB could already share it with
+        other threads while the transaction is still being ended.  This also
+        holds if the transaction was not started with begin().
+
+        If another thread that already shares the connection calls begin()
+        in the meantime, then the connection stays marked afterwards.
         """
+        with self._transaction_lock:
+            begun = self._begun
+            self._ending += 1
+            self._transaction = True
         try:
-            getattr(self._con, method)()
-        except self._failures as error:  # cannot end the transaction
-            try:  # try to reopen the connection
-                con = self._create()
-            except Exception:
-                self._transaction = False
-            except BaseException:  # e.g. a keyboard interrupt
-                self._transaction = False
-                raise
-            else:
-                try:
-                    with suppress(Exception):
-                        self._con.close()
-                finally:
-                    # this also marks the transaction as ended; do not do this
-                    # again later, since another thread could already have
-                    # started a new transaction then
-                    self._store(con)
-            raise error  # re-raise the original error
-        except BaseException:
-            self._transaction = False
-            raise
-        self._transaction = False
+            yield
+        finally:
+            with self._transaction_lock:
+                self._ending -= 1
+                self._ended = max(self._ended, begun)
+                self._transaction = (
+                    self._ending > 0 or self._begun > self._ended)
+
+    def _end_transaction(self, method):
+        """End a transaction with the given method of the connection."""
+        with self._ending_transaction():
+            try:
+                getattr(self._con, method)()
+            except self._failures as error:  # cannot end the transaction
+                try:  # try to reopen the connection
+                    con = self._create()
+                except Exception:  # noqa: S110
+                    pass
+                else:
+                    self._replace(con)
+                raise error  # re-raise the original error
 
     def commit(self):
         """Commit any pending transaction."""
@@ -576,9 +610,8 @@ class SteadyDBConnection:
         then the transaction is still open on it, so it must be rolled back
         before it is marked as ended.
         """
-        with suppress(Exception):
+        with self._ending_transaction(), suppress(Exception):
             self._con.rollback()
-        self._transaction = False
 
     def ping(self, *args, **kwargs):
         """Ping connection."""
@@ -617,8 +650,7 @@ class SteadyDBConnection:
                 except Exception:  # noqa: S110
                     pass
                 else:
-                    self._close()
-                    self._store(con)
+                    self._replace(con)
                     if transaction:
                         raise error  # re-raise the original error again
                     return cursor
@@ -812,8 +844,7 @@ class SteadyDBCursor:
                     else:
                         if transaction:
                             self.close()
-                            con._close()
-                            con._store(con2)
+                            con._replace(con2)
                             self._cursor = cursor2
                             self._closed = False
                             raise error  # raise the original error again
@@ -837,8 +868,7 @@ class SteadyDBCursor:
                             use2 = True
                         if use2:
                             self.close()
-                            con._close()
-                            con._store(con2)
+                            con._replace(con2)
                             self._cursor = cursor2
                             self._closed = False
                             con._usage += 1

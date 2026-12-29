@@ -311,6 +311,7 @@ class PooledDB:
         self._idle_cache = []  # the actual pool of idle connections
         self._lock = Condition()
         self._connections = 0
+        self._waiting = 0  # number of threads waiting for a transaction
         # Establish an initial number of idle database connections:
         idle = [self.dedicated_connection() for i in range(mincached)]
         while idle:
@@ -359,7 +360,7 @@ class PooledDB:
                         # wait until the situation has changed and start over,
                         # since by then the connection may have become idle
                         # and been removed from the shared cache altogether
-                        self._wait_lock()
+                        self._wait_for_transaction()
                         continue
                     del self._shared_cache[0]  # get it
                     con.con._ping_check()  # check the underlying connection
@@ -404,11 +405,15 @@ class PooledDB:
             self.cache(con.con)  # so add it to the idle cache
 
     def _transaction_ended(self):
-        """Wake up the threads waiting for a shared connection."""
-        with self._lock:
-            # wake up all threads, since some of them may be waiting
-            # for a dedicated connection and cannot make use of this
-            self._lock.notify_all()
+        """Wake up the threads waiting for the end of a transaction."""
+        # Only lock the pool if this is really necessary, since it can be
+        # locked for a long time while another connection is established.
+        # No thread is missed, see the _wait_for_transaction() method.
+        if self._waiting:
+            with self._lock:
+                # wake up all threads, since some of them may be waiting
+                # for a dedicated connection and cannot make use of this
+                self._lock.notify_all()
 
     def cache(self, con):
         """Put a dedicated connection back into the idle cache."""
@@ -420,7 +425,9 @@ class PooledDB:
             else:  # if the idle cache is already full,
                 con.close()  # then close the connection
             self._connections -= 1
-            self._lock.notify()
+            # wake up all threads, since some of them may be waiting for the
+            # end of a transaction and cannot make use of this connection
+            self._lock.notify_all()
 
     def close(self):
         """Close all connections in the pool."""
@@ -446,6 +453,19 @@ class PooledDB:
             self.close()
         except:  # noqa: E722, S110
             pass
+
+    def _wait_for_transaction(self):
+        """Wait until a transaction on a shared connection has ended."""
+        self._waiting += 1
+        try:
+            # Check again after announcing that this thread is waiting.
+            # When a transaction ends, it is first marked as ended before
+            # looking for waiting threads, so either we notice this here,
+            # or this thread is noticed there and will be notified.
+            if all(con.con._transaction for con in self._shared_cache):
+                self._wait_lock()
+        finally:
+            self._waiting -= 1
 
     def _wait_lock(self):
         """Wait until notified or report an error."""

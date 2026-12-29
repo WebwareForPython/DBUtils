@@ -1,0 +1,114 @@
+"""Stress test for the PooledDB module.
+
+Many threads use a pool in random ways at the same time, with a mock database
+module that is slow and sometimes fails.  It keeps track of the transactions
+independently of DBUtils, so that the following can be checked:
+
+* A connection is never newly shared while a transaction is open on it.
+* No thread waits forever for a connection.
+* All connections are returned to the pool and not in a transaction then.
+
+This can only find problems, but not prove that there are none.  A failure
+always indicates a real problem, even if it cannot be reproduced every time.
+Note that the seeds do not determine how the threads are scheduled.
+"""
+
+import sys
+from random import Random
+from threading import Thread
+from time import monotonic
+
+import pytest
+
+from dbutils.pooled_db import PooledDB, SharedDBConnection
+
+from . import mock_db
+from .mock_slow_db import SlowDatabase
+
+NUM_THREADS = 8
+NUM_ROUNDS = 40
+TIMEOUT = 30  # seconds, only reached when threads are waiting forever
+
+
+def use_connection(pool, random):
+    """Use a connection from the pool in a random way."""
+    con = pool.connection(shareable=random.random() < 0.8)
+    try:
+        for _ in range(random.randint(1, 2)):
+            if random.random() < 0.6:
+                con.begin()
+            try:
+                con.cursor().execute('select test')
+            except mock_db.Error:
+                if random.random() < 0.5:
+                    con.rollback()
+                raise
+            # can also happen without having called begin()
+            end = random.choice((con.commit, con.rollback, None))
+            if end:
+                end()
+    finally:
+        con.close()
+
+
+@pytest.fixture
+def switch_often():
+    """Let Python switch between the threads more often than usual."""
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-5)
+    yield
+    sys.setswitchinterval(interval)
+
+
+@pytest.mark.usefixtures("switch_often")
+@pytest.mark.parametrize("reset", [False, True])
+@pytest.mark.parametrize(("maxshared", "maxconnections"), [
+    (1, 1), (1, 2), (2, 2), (2, 3), (2, 0)])
+@pytest.mark.parametrize("seed", range(2))
+def test_stress(monkeypatch, maxshared, maxconnections, reset, seed):
+    """Use a pool with shared connections in many threads."""
+    problems = []
+    share = SharedDBConnection.share
+
+    def checked_share(shared_con):
+        con = shared_con.con
+        dbapi_con = con._con
+        transaction = dbapi_con.transaction
+        # DBUtils must know about every transaction as long as it is open
+        if (transaction and not con._transaction
+                and dbapi_con.transaction is transaction
+                and con._con is dbapi_con):
+            problems.append("shared in a transaction")
+        share(shared_con)
+
+    monkeypatch.setattr(SharedDBConnection, 'share', checked_share)
+
+    pool = PooledDB(
+        SlowDatabase(seed), maxshared=maxshared,
+        maxconnections=maxconnections, blocking=True, reset=reset)
+
+    def work(random):
+        for _ in range(NUM_ROUNDS):
+            try:
+                use_connection(pool, random)
+            except mock_db.Error:
+                pass  # these errors are expected
+            except Exception as error:
+                problems.append(repr(error))
+                raise
+
+    threads = [
+        Thread(target=work, args=(Random(f'{seed}-{i}'),), daemon=True)  # noqa: S311
+        for i in range(NUM_THREADS)]
+    for thread in threads:
+        thread.start()
+    deadline = monotonic() + TIMEOUT
+    for thread in threads:
+        thread.join(max(0, deadline - monotonic()))
+
+    assert not problems
+    assert not any(thread.is_alive() for thread in threads), "still waiting"
+    assert pool._connections == 0
+    assert not pool._shared_cache
+    assert not any(con._transaction for con in pool._idle_cache)
+    assert not any(con._con.transaction for con in pool._idle_cache)
