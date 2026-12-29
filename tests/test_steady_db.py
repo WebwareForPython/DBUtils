@@ -1678,3 +1678,76 @@ def test_rollback_when_cursor_fails_and_reopening_fails_as_well():
         db.cursor()
     assert rollbacks == [True]
     assert not db._transaction
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+def test_transaction_ends_after_method_has_finished(method):
+    """Check that the transaction is not marked as ended too early."""
+    db = steady_db_connect(dbapi)
+    states = []
+    setattr(db._con, method, lambda: states.append(db._transaction))
+    db.begin()
+    getattr(db, method)()
+    assert states == [True]
+    assert not db._transaction
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+@pytest.mark.parametrize("error", [
+    dbapi.OperationalError, dbapi.ProgrammingError, KeyboardInterrupt])
+@pytest.mark.parametrize("can_reopen", [True, False])
+def test_transaction_ends_when_method_fails(method, error, can_reopen):
+    """Check that the transaction is marked as ended after an error."""
+    db = steady_db_connect(dbapi, database='ok')
+    con = db._con
+    states = []
+
+    def fail():
+        states.append(db._transaction)
+        raise error
+
+    def close():
+        # the old connection must not be shared when it is being replaced
+        states.append(db._transaction)
+
+    setattr(con, method, fail)
+    con.close = close
+    if not can_reopen:
+        db._kwargs['database'] = 'error'
+    db.begin()
+    with pytest.raises(error):
+        getattr(db, method)()
+    assert not db._transaction
+    if can_reopen and error is dbapi.OperationalError:
+        assert states == [True, True]
+        assert db._con is not con
+        assert db._con.valid
+    else:
+        assert states == [True]
+        assert db._con is con
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+@pytest.mark.parametrize("interrupted", ["create", "close"])
+def test_transaction_ends_when_failover_is_interrupted(method, interrupted):
+    """Check that the transaction is marked as ended after an interrupt."""
+    db = steady_db_connect(dbapi)
+    con = db._con
+
+    def fail():
+        raise dbapi.OperationalError
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    setattr(con, method, fail)
+    if interrupted == 'create':
+        db._create = interrupt
+    else:
+        con.close = interrupt
+    db.begin()
+    with pytest.raises(KeyboardInterrupt):
+        getattr(db, method)()
+    assert not db._transaction
+    # the new connection is used if it could already be created
+    assert (db._con is con) == (interrupted == 'create')

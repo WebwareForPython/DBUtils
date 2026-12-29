@@ -398,8 +398,17 @@ class PooledDB:
                 # try to remove it from shared cache
                 with suppress(ValueError):  # if pool has already been closed
                     self._shared_cache.remove(con)
+            else:  # others still use it, but it may be shareable again
+                self._lock.notify_all()
         if not shared:  # connection has become idle,
             self.cache(con.con)  # so add it to the idle cache
+
+    def _transaction_ended(self):
+        """Wake up the threads waiting for a shared connection."""
+        with self._lock:
+            # wake up all threads, since some of them may be waiting
+            # for a dedicated connection and cannot make use of this
+            self._lock.notify_all()
 
     def cache(self, con):
         """Put a dedicated connection back into the idle cache."""
@@ -562,6 +571,23 @@ class PooledSharedDBConnection:
         if self._con:
             self._pool.unshare(self._shared_con)
             self._shared_con = self._con = None
+
+    def commit(self):
+        """Commit any pending transaction."""
+        self._end_transaction('commit')
+
+    def rollback(self):
+        """Rollback pending transaction."""
+        self._end_transaction('rollback')
+
+    def _end_transaction(self, method):
+        """End a transaction and let waiting threads share the connection."""
+        if not self._con:
+            raise InvalidConnectionError
+        try:
+            getattr(self._con, method)()
+        finally:  # the transaction is also marked as ended after an error
+            self._pool._transaction_ended()
 
     def __getattr__(self, name):
         """Proxy all members of the class."""

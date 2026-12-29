@@ -381,9 +381,10 @@ class SteadyDBConnection:
     def _store(self, con):
         """Store a database connection for subsequent use."""
         self._con = con
-        self._transaction = False
         self._closed = False
         self._usage = 0
+        # must come last, since PooledDB can then share the connection
+        self._transaction = False
 
     def _close(self):
         """Close the tough connection.
@@ -514,35 +515,45 @@ class SteadyDBConnection:
         else:
             begin(*args, **kwargs)
 
-    def commit(self):
-        """Commit any pending transaction."""
-        self._transaction = False
+    def _end_transaction(self, method):
+        """End a transaction with the given method of the connection.
+
+        The connection stays marked as being in a transaction until the
+        method has finished.  Otherwise, PooledDB could already share it with
+        other threads while the transaction is still being ended.
+        """
         try:
-            self._con.commit()
-        except self._failures as error:  # cannot commit
+            getattr(self._con, method)()
+        except self._failures as error:  # cannot end the transaction
             try:  # try to reopen the connection
                 con = self._create()
-            except Exception:  # noqa: S110
-                pass
+            except Exception:
+                self._transaction = False
+            except BaseException:  # e.g. a keyboard interrupt
+                self._transaction = False
+                raise
             else:
-                self._close()
-                self._store(con)
+                try:
+                    with suppress(Exception):
+                        self._con.close()
+                finally:
+                    # this also marks the transaction as ended; do not do this
+                    # again later, since another thread could already have
+                    # started a new transaction then
+                    self._store(con)
             raise error  # re-raise the original error
+        except BaseException:
+            self._transaction = False
+            raise
+        self._transaction = False
+
+    def commit(self):
+        """Commit any pending transaction."""
+        self._end_transaction('commit')
 
     def rollback(self):
         """Rollback pending transaction."""
-        self._transaction = False
-        try:
-            self._con.rollback()
-        except self._failures as error:  # cannot rollback
-            try:  # try to reopen the connection
-                con = self._create()
-            except Exception:  # noqa: S110
-                pass
-            else:
-                self._close()
-                self._store(con)
-            raise error  # re-raise the original error
+        self._end_transaction('rollback')
 
     def cancel(self):
         """Cancel a long-running transaction.

@@ -11,7 +11,7 @@ Copyright and credit info:
 """
 
 from queue import Empty, Queue
-from threading import Thread
+from threading import Event, Thread
 
 import pytest
 
@@ -1390,13 +1390,106 @@ def test_shared_in_transaction_blocking(dbapi):
     assert thread.is_alive()
     assert not shared
     db.commit()
-    # the thread is woken up when a connection is put back into the pool,
-    # and then finds the connection shareable again
-    pool.dedicated_connection().close()
-    thread.join(0.1)
+    # the thread is woken up and finds the connection shareable again
+    thread.join(5)
     assert not thread.is_alive()
     assert len(shared) == 1
     assert shared[0]._con is con
+
+
+def signal_waiting(pool):
+    """Get an event that is set when a thread waits for a connection."""
+    is_waiting = Event()
+    wait_lock = pool._wait_lock
+
+    def signal_and_wait():
+        # the pool is still locked here, and is only unlocked by waiting
+        is_waiting.set()
+        wait_lock()
+
+    pool._wait_lock = signal_and_wait
+    return is_waiting
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+@pytest.mark.parametrize("fails", [False, True])
+def test_shared_when_transaction_has_ended(dbapi, method, fails):
+    """Check that a connection is shared as soon as its transaction ended."""
+    pool = PooledDB(dbapi, maxshared=1, maxconnections=1, blocking=True)
+    is_waiting = signal_waiting(pool)
+    db = pool.connection()
+    con = db._con
+    is_ending, may_end = Event(), Event()
+    shared, errors = [], []
+
+    def end_slowly():
+        is_ending.set()
+        may_end.wait(5)
+        if fails:
+            raise dbapi.ProgrammingError
+
+    setattr(con._con, method, end_slowly)
+
+    def end_transaction():
+        try:
+            getattr(db, method)()
+        except dbapi.ProgrammingError as error:
+            errors.append(error)
+
+    def connection():
+        shared.append(pool.connection())
+
+    db.begin()
+    ending = Thread(target=end_transaction, daemon=True)
+    ending.start()
+    assert is_ending.wait(5)
+    waiting = Thread(target=connection, daemon=True)
+    waiting.start()
+    # the connection is not shared while the transaction is being ended
+    assert is_waiting.wait(5)
+    assert not shared
+    may_end.set()
+    ending.join(5)
+    assert not ending.is_alive()
+    assert len(errors) == fails
+    # then it is shared, although the first thread has not closed it
+    waiting.join(5)
+    assert not waiting.is_alive()
+    assert len(shared) == 1
+    assert shared[0]._con is con
+
+
+def test_shared_when_closed_after_transaction_while_still_shared(dbapi):
+    """Check that waiting threads are also woken up by a partial unshare."""
+    pool = PooledDB(dbapi, maxshared=1, maxconnections=1, blocking=True)
+    is_waiting = signal_waiting(pool)
+    db1 = pool.connection()
+    db2 = pool.connection()
+    con = db1._con
+    assert db2._con is con
+    db1.begin()
+    shared = []
+    waiting = Thread(
+        target=lambda: shared.append(pool.connection()), daemon=True)
+    waiting.start()
+    assert is_waiting.wait(5)
+    # end the transaction in the same way as when a statement has failed
+    con._abandon_transaction()
+    db1.close()
+    waiting.join(5)
+    assert not waiting.is_alive()
+    assert len(shared) == 1
+    assert shared[0]._con is con
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+def test_end_transaction_on_closed_shared_connection(dbapi, method):
+    """Check that a closed shared connection cannot end a transaction."""
+    pool = PooledDB(dbapi, maxshared=1)
+    db = pool.connection()
+    db.close()
+    with pytest.raises(InvalidConnectionError):
+        getattr(db, method)()
 
 
 def test_shared_in_transaction_becoming_idle(dbapi):

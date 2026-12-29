@@ -1,6 +1,22 @@
 Changelog for DBUtils
 +++++++++++++++++++++
 
+3.2.2
+=====
+
+DBUtils 3.2.2 has not been released yet.
+
+Bugfixes:
+
+* Fixed ``PooledDB`` sharing a connection with other threads while a
+  transaction on it was still being committed or rolled back. Changes made by
+  another thread could then be lost or committed by mistake. This affects only
+  pools with shared connections (``maxshared``). Thanks to William L (@liywjl)
+  for reporting this problem (#59).
+* Threads waiting for a shared connection of a ``PooledDB`` are now woken up
+  as soon as the transaction on it has ended. Before, they had to wait until
+  a connection was returned to the pool.
+
 3.2.1
 =====
 
