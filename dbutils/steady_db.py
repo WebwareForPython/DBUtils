@@ -281,6 +281,15 @@ class _DriverIterator:
             if state.finalizers:
                 state.run_finalizers()
 
+    def __enter__(self):
+        """Enter the runtime context of the original iterator."""
+        result = call_driver(self._iterator.__enter__)
+        return self if result is self._iterator else result
+
+    def __exit__(self, *exc):
+        """Exit the runtime context of the original iterator."""
+        return call_driver(self._iterator.__exit__, *exc)
+
     def __getattr__(self, name):
         """Inherit methods and attributes of the original iterator."""
         if name.startswith('__') or name == '_iterator':
@@ -758,6 +767,8 @@ class SteadyDBConnection:
 
         If the underlying driver supports this method, it will be called
         with the given parameters (e.g. for distributed transactions).
+        This raises an error if another thread sharing the connection has
+        replaced it in the meantime.
         """
         self._begin(None, args, kwargs)
 
@@ -1207,6 +1218,11 @@ class SteadyDBConnection:
 
     def _shared_cursor(self, user, args, kwargs):
         """Return a new cursor for the given user of a shared connection."""
+        if type(self).cursor is not SteadyDBConnection.cursor:
+            # the method has been customized in a subclass
+            cursor = self.cursor(*args, **kwargs)
+            cursor._user = user
+            return cursor
         cursor = SteadyDBCursor.__new__(SteadyDBCursor)
         cursor._init(self, user, args, kwargs)
         return cursor

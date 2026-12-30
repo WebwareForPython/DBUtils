@@ -441,7 +441,8 @@ wieder mit <span class="docutils literal">db.close()</span> an den Pool zurückg
 Weise eine neue Verbindung erhalten.</p>
 <p>Verlassen Sie sich hierfür nicht auf die automatische Speicherbereinigung, denn
 es kann einige Zeit dauern, bis diese eine nicht geschlossene Verbindung
-zurückgibt.</p>
+zurückgibt. Bis dahin kann eine offene Transaktion auf dieser Verbindung auch
+andere Befehle in der Datenbank blockieren.</p>
 <aside class="admonition warning">
 <p class="admonition-title">Warnung</p>
 <p>Verwenden Sie keinen Pool, um die Verbindungen eines anderen Pools zu

@@ -399,7 +399,8 @@ this. If you want to have a dedicated connection, use:</p>
 <p>If you don't need it anymore, you should immediately return it to the
 pool with <span class="docutils literal">db.close()</span>. You can get another connection in the same way.</p>
 <p>Do not rely on the garbage collection for this, since it can take some time
-until it returns a connection that has not been closed.</p>
+until it returns a connection that has not been closed. Until then, an open
+transaction on this connection can also block other statements in the database.</p>
 <aside class="admonition warning">
 <p class="admonition-title">Warning</p>
 <p>Do not use a pool to create the connections of another pool. This has no

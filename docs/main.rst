@@ -415,7 +415,8 @@ If you don't need it anymore, you should immediately return it to the
 pool with ``db.close()``. You can get another connection in the same way.
 
 Do not rely on the garbage collection for this, since it can take some time
-until it returns a connection that has not been closed.
+until it returns a connection that has not been closed. Until then, an open
+transaction on this connection can also block other statements in the database.
 
 .. warning::
     Do not use a pool to create the connections of another pool. This has no

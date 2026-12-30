@@ -1939,6 +1939,12 @@ def test_driver_attributes_and_arguments_are_kept():
         def __iter__(self):
             return self
 
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.extra = 'exited'
+
         def __next__(self):
             if not self.rows:
                 raise StopIteration
@@ -1978,3 +1984,8 @@ def test_driver_attributes_and_arguments_are_kept():
     with pytest.raises(ValueError):  # noqa: PT011
         next(rows)
     assert list(rows) == [42]
+    # the iterator can also be a context manager
+    with rows as same_rows:
+        assert same_rows is rows
+        assert rows.extra == 'extra'
+    assert rows.extra == 'exited'

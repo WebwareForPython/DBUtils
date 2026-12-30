@@ -2223,6 +2223,27 @@ def test_isfatal_is_asked_once_for_cursor(shareable, in_transaction):
     assert len(errors) == 1
 
 
+@pytest.mark.parametrize("shareable", [False, True])
+def test_customized_cursor_method(shareable):
+    """Check that a cursor method of a subclass is used."""
+
+    class Connection(SteadyDBConnection):
+        def cursor(self, *args, **kwargs):
+            cursor = super().cursor(*args, **kwargs)
+            cursor.customized = True
+            return cursor
+
+    class Pool(PooledDB):
+        def steady_connection(self):
+            return Connection(self._creator)
+
+    pool = Pool(mock_row_db.Database(), maxshared=1, maxconnections=1)
+    db = pool.connection(shareable)
+    cursor = db.cursor()
+    assert cursor.customized
+    assert cursor._user == (id(db) if shareable else None)
+
+
 @pytest.mark.parametrize("fatal", [None, False])
 def test_other_error_does_not_hide_lost_transaction(fatal):
     """Check that only errors about the connection count as information."""

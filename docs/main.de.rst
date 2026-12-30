@@ -457,7 +457,8 @@ Weise eine neue Verbindung erhalten.
 
 Verlassen Sie sich hierfür nicht auf die automatische Speicherbereinigung, denn
 es kann einige Zeit dauern, bis diese eine nicht geschlossene Verbindung
-zurückgibt.
+zurückgibt. Bis dahin kann eine offene Transaktion auf dieser Verbindung auch
+andere Befehle in der Datenbank blockieren.
 
 .. warning::
     Verwenden Sie keinen Pool, um die Verbindungen eines anderen Pools zu

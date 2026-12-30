@@ -694,6 +694,7 @@ class PooledSharedDBConnection:
 
         The connection is not shared with further threads until this user
         calls commit() or rollback() or closes the pooled connection.
+        This raises an error if another user replaces it in the meantime.
         """
         self._get_con()._begin(id(self), args, kwargs)
 
@@ -704,7 +705,7 @@ class PooledSharedDBConnection:
     def commit(self):
         """Commit any pending transaction.
 
-        This raises an error if the transaction has been lost because of
+        This raises an error if the transaction may have been lost because of
         another user who was already sharing the connection at the beginning.
         """
         self._end_transaction('commit')
