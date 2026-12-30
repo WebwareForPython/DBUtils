@@ -240,8 +240,11 @@ def finalize(function):
         function()
 
 
-def call_driver(_function, *args, **kwargs):
+def call_driver(*args, **kwargs):
     """Call a function of the database driver.
+
+    The function must be passed as the first argument.  It has no name here,
+    since the driver could use the same name for a keyword argument.
 
     The driver can hold locks of its own.  If the garbage collector ran the
     finalizers of other connections or cursors meanwhile, and these also called
@@ -250,32 +253,40 @@ def call_driver(_function, *args, **kwargs):
     calls = _thread_state.calls
     calls.number += 1
     try:
-        return _function(*args, **kwargs)
+        return args[0](*args[1:], **kwargs)
     finally:
         calls.number -= 1
         if _thread_state.finalizers:
             _thread_state.run_finalizers()
 
 
-def _iterate(iterator):
-    """Iterate over the rows of a cursor of the database driver.
+class _DriverIterator:
+    """An iterator over the rows of a cursor of the database driver."""
 
-    This does the same as call_driver() for every row, but faster.
-    """
-    state = _thread_state
-    get_next = iterator.__next__
-    while True:
-        calls = state.calls  # the thread can be a different one now
+    def __init__(self, iterator):
+        self._iterator = iterator
+        self._get_next = iterator.__next__
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        # this does the same as call_driver(), but faster
+        state = _thread_state
+        calls = state.calls
         calls.number += 1
         try:
-            row = get_next()
-        except StopIteration:
-            return
+            return self._get_next()
         finally:
             calls.number -= 1
             if state.finalizers:
                 state.run_finalizers()
-        yield row
+
+    def __getattr__(self, name):
+        """Inherit methods and attributes of the original iterator."""
+        if name.startswith('__') or name == '_iterator':
+            raise AttributeError(name)
+        return getattr(self._iterator, name)
 
 
 def connect(
@@ -1255,10 +1266,10 @@ class SteadyDBCursor:
         """Make cursor compatible to the iteration protocol."""
         cursor = self._cursor
         try:  # use iterator provided by original cursor
-            iterator = iter(cursor)
+            iterator = call_driver(iter, cursor)
         except TypeError:  # create iterator if not provided
             iterator = iter(cursor.fetchone, None)
-        return _iterate(iterator)
+        return _DriverIterator(iterator)
 
     @property
     def dbapi_cursor(self):
@@ -1483,7 +1494,8 @@ class SteadyDBCursor:
                 # make execution methods "tough"
                 return self._get_tough_method(name)
             attribute = getattr(self._cursor, name)
-            if name.startswith('fetch') or name == 'nextset':
+            if callable(attribute) and (
+                    name.startswith('fetch') or name == 'nextset'):
                 return partial(call_driver, attribute)
             return attribute
         raise InvalidCursorError

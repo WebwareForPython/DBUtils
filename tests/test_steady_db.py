@@ -1927,3 +1927,49 @@ def test_cursor_error_in_transaction_with_any_argument(name):
     db._con.cursor = fail
     with pytest.raises(dbapi.OperationalError):
         db.cursor(**{name: True})
+
+
+def test_driver_attributes_and_arguments_are_kept():
+    """Check that everything provided by the driver is passed on."""
+
+    class Iterator:
+        extra = 'extra'
+        rows = (ValueError, 42)
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if not self.rows:
+                raise StopIteration
+            row, self.rows = self.rows[0], self.rows[1:]
+            if row is ValueError:
+                raise ValueError
+            return row
+
+    class Cursor(dbapi.Cursor):
+        fetch_size = 100
+        nextset = None
+
+        def __init__(self, con, _function=None, function=None):
+            super().__init__(con)
+            self.arguments = _function, function
+
+        def __iter__(self):
+            return Iterator()
+
+    db = steady_db_connect(dbapi)
+    con = db._con
+    con.cursor = lambda **kwargs: Cursor(con, **kwargs)
+    cursor = db.cursor(_function=1, function=2)
+    assert cursor.arguments == (1, 2)
+    assert cursor.fetch_size == 100
+    assert cursor.nextset is None
+    rows = iter(cursor)
+    assert iter(rows) is rows
+    assert rows.extra == 'extra'
+    assert not hasattr(rows, 'other')
+    # iterating can be continued after an error
+    with pytest.raises(ValueError):  # noqa: PT011
+        next(rows)
+    assert list(rows) == [42]

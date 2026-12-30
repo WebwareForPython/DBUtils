@@ -2814,7 +2814,7 @@ class LockingDatabase(mock_row_db.Database):
                     setattr(self, name, database.lock(name, lambda: None))
 
             def __iter__(self):
-                return self
+                return database.lock('iter', lambda: self)()
 
             def __next__(self):
                 database.lock('next', lambda: None)()
@@ -2831,7 +2831,7 @@ class LockingDatabase(mock_row_db.Database):
 @pytest.mark.parametrize("name", [
     'connect', 'begin', 'commit', 'rollback', 'close', 'cursor', 'ping',
     'cancel', 'execute', 'close cursor', 'fetchone', 'fetchall', 'nextset',
-    'callproc', 'next'])
+    'callproc', 'iter', 'next'])
 def test_finalizers_do_not_call_driver_recursively(name, shareable):
     """Check that nothing is finalized while the driver can hold a lock."""
     database = LockingDatabase()
@@ -2855,7 +2855,7 @@ def test_finalizers_do_not_call_driver_recursively(name, shareable):
         steady_db.connect(database).close()
     elif name == 'close cursor':
         cursor.close()
-    elif name == 'next':
+    elif name in ('iter', 'next'):
         assert list(cursor) == []
     elif name == 'execute':
         cursor.execute('select')
