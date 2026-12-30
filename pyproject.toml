@@ -51,6 +51,10 @@ packages = ["dbutils"]
 platforms = ["any"]
 include-package-data = false
 
+[tool.pytest.ini_options]
+markers = ["slow: tests taking a long time, only run with 'pytest -m slow'"]
+addopts = "-m 'not slow'"
+
 [tool.ruff]
 line-length = 79
 target-version = "py37"

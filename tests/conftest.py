@@ -2,6 +2,8 @@
 
 import pytest
 
+from dbutils import steady_db
+
 from . import mock_db
 
 
@@ -49,3 +51,13 @@ def pinger(con_cls):  # noqa: ARG001
 
     check.calls = []
     return check
+
+
+@pytest.fixture(autouse=True)
+def check_thread_state():
+    """Check that no locks or postponed finalizers are left behind."""
+    yield
+    state = steady_db._thread_state
+    result = state.locks, state.running, len(state.finalizers)
+    state.__init__()  # do not affect the other tests
+    assert result == (0, False, 0)

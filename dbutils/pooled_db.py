@@ -396,8 +396,11 @@ class PooledDB:
                         except IndexError:  # else get a fresh connection
                             con = self.steady_connection()
                         else:
-                            con._pooled = False  # in case of an error
-                            con._ping_check()  # check this connection
+                            try:
+                                con._ping_check()  # check this connection
+                            except BaseException:
+                                con._pooled = False  # let it be closed
+                                raise
                         # the connection must not keep the pool alive
                         con._shareable_again = WeakMethod(
                             self._transaction_ended)
@@ -426,7 +429,7 @@ class PooledDB:
                     break
                 # put the connection (back) into the shared cache
                 self._shared_cache.append(con)
-                self._lock.notify()
+                self._lock.notify_all()
             con = PooledSharedDBConnection(self, con)
         else:  # try to get a dedicated connection
             with self._lock:
@@ -439,8 +442,11 @@ class PooledDB:
                 except IndexError:  # else get a fresh connection
                     con = self.steady_connection()
                 else:
-                    con._pooled = False  # in case of an error
-                    con._ping_check()  # check connection
+                    try:
+                        con._ping_check()  # check connection
+                    except BaseException:
+                        con._pooled = False  # let it be closed
+                        raise
                 pooled_con = PooledDedicatedDBConnection(self, con)
                 con._pooled = True
                 con = pooled_con
@@ -535,6 +541,10 @@ class PooledDB:
     def _wait_lock(self):
         """Wait until notified or report an error."""
         if not self._blocking:
+            if self._pool_lock._abandoned:
+                # connections that could not be returned by their finalizers
+                self._pool_lock._return_abandoned()
+                return
             raise TooManyConnectionsError
         self._lock.wait()
 

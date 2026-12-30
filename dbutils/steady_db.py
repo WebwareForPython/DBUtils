@@ -138,12 +138,19 @@ class _ThreadState(local):
     def __init__(self):
         self.locks = 0  # number of safe locks held by this thread
         self.finalizers = []  # must be called when they are released
+        self.running = False  # whether the finalizers are just being called
 
     def run_finalizers(self):
         """Call all postponed finalizers."""
-        while self.finalizers:
-            with suppress(Exception):
-                self.finalizers.pop()()
+        if self.running:  # the outer call does this, without recursion
+            return
+        self.running = True
+        try:
+            while self.finalizers:
+                with suppress(Exception):
+                    self.finalizers.pop()()
+        finally:
+            self.running = False
 
 
 _thread_state = _ThreadState()
@@ -1112,12 +1119,12 @@ class SteadyDBConnection:
         """Delete the steady connection."""
         # builtins (including Exceptions) might not exist anymore
         try:
-            # The connection is not in the pool any more, and its lock must not
-            # be acquired here, so the pool must not be notified.
-            self._shareable_again = None
             # This can also be called when a pooled connection has just been
-            # returned to the pool by another finalizer.
+            # returned to the pool by another finalizer, and even when it is
+            # already in use again.  Then the pool takes care of closing it.
             if not self._pooled:
+                # the lock of the pool must not be acquired in a finalizer
+                self._shareable_again = None
                 self._close()  # make sure the connection is closed
         except:  # noqa: E722, S110
             pass

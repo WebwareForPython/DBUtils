@@ -3,11 +3,10 @@
 Contrary to the stress test, this finds problems systematically and always in
 the same way.  See the interleaving module for how this works.
 
-Only a selection of the scenarios is run by default.  Set the environment
-variable TEST_ALL_RACES to run all of them, which takes about a minute.
+Most of these tests are only run with "pytest -m slow", since they take several
+minutes altogether.
 """
 
-import os
 from contextlib import suppress
 from itertools import count
 
@@ -404,7 +403,7 @@ def run_scenario(
 USES = [use_transaction, roll_back, forget_to_end, use_no_transaction,
         only_roll_back, roll_back_before, do_nothing]
 
-ALL_FAILURES = [
+FAILURES = [
     (), ('insert a',), ('insert a', 'connect'),
     ('break insert a',), ('break insert a', 'connect'),
     ('commit a',), ('commit a', 'connect'),
@@ -415,15 +414,19 @@ ALL_FAILURES = [
     ('wrong insert a',), ('wrong commit a',),
     ('wrong insert a', 'break commit b'), ('wrong rollback a', 'commit b')]
 
-if os.environ.get('TEST_ALL_RACES'):
-    FAILURES, SECOND_USES = ALL_FAILURES, USES
-else:
-    FAILURES = [('break insert a', 'connect'), ('commit a',)]
-    SECOND_USES = [use_transaction, forget_to_end, only_roll_back]
+
+@pytest.mark.parametrize("failures", [
+    (), ('break insert a', 'connect'), ('commit a',)], ids=", ".join)
+def test_two_users(monkeypatch, failures):
+    """Check that a new user cannot get into a transaction (quick test)."""
+    run_scenario(
+        monkeypatch, [use_transaction], [use_transaction],
+        failures, max_preemptions=1, keep=True)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("failures", FAILURES, ids=", ".join)
-@pytest.mark.parametrize("second", SECOND_USES)
+@pytest.mark.parametrize("second", USES)
 def test_transactions(monkeypatch, second, failures):
     """Check that a new user cannot get into a transaction of others."""
     run_scenario(
@@ -431,6 +434,7 @@ def test_transactions(monkeypatch, second, failures):
         failures, max_preemptions=1)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("failures", [
     # after such a rollback, the transaction can still be open
     failures for failures in FAILURES if 'wrong rollback a' not in failures],
@@ -443,11 +447,13 @@ def test_nobody_waits_forever(monkeypatch, first, failures):
         failures, max_preemptions=1, keep=True)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("options", [
     {'maxshared': 2, 'maxconnections': 2}, {'maxusage': 1}, {'reset': False},
     {'ping': (7, lambda con: not con.broken)}],
     ids=["two connections", "maxusage", "no reset", "ping"])
-@pytest.mark.parametrize("failures", FAILURES[:1], ids=", ".join)
+@pytest.mark.parametrize("failures", [
+    ('break insert a', 'connect'), ('commit a',)], ids=", ".join)
 def test_other_options(monkeypatch, failures, options):
     """Check that these options do not cause additional problems."""
     run_scenario(
@@ -455,6 +461,7 @@ def test_other_options(monkeypatch, failures, options):
         [use_transaction], failures, max_preemptions=1, **options)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("failures", [
     ('insert b',), ('insert b', 'connect'), ('break insert b', 'connect')],
     ids=", ".join)

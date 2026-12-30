@@ -14,13 +14,14 @@ independently of DBUtils, so that the following can be checked:
 This can only find problems, but not prove that there are none.  A failure
 always indicates a real problem, even if it cannot be reproduced every time.
 Note that the seeds do not determine how the threads are scheduled.
+Most of these tests are only run with "pytest -m slow".
 """
 
 import gc
 import sys
 from random import Random
 from threading import Thread
-from time import monotonic
+from time import monotonic, sleep
 
 import pytest
 
@@ -53,7 +54,14 @@ def use_connection(pool, random):
             if end:
                 end()
     finally:
-        con.close()
+        action = random.random()
+        if action < 0.8:
+            con.close()
+        elif action < 0.9:  # leave this to the garbage collection
+            cycle = [con]
+            cycle.append(cycle)
+            del cycle
+        del con
 
 
 @pytest.fixture
@@ -70,8 +78,10 @@ def switch_often():
 @pytest.mark.usefixtures("switch_often")
 @pytest.mark.parametrize("reset", [False, True])
 @pytest.mark.parametrize(("maxshared", "maxconnections"), [
-    (1, 1), (1, 2), (2, 2), (2, 3), (2, 0)])
-@pytest.mark.parametrize("seed", range(2))
+    (1, 1), (2, 3), *(pytest.param(*args, marks=pytest.mark.slow)
+                      for args in ((1, 2), (2, 2), (2, 0)))])
+@pytest.mark.parametrize("seed", [
+    0, *(pytest.param(seed, marks=pytest.mark.slow) for seed in range(1, 6))])
 def test_stress(monkeypatch, maxshared, maxconnections, reset, seed):
     """Use a pool with shared connections in many threads."""
     problems = []
@@ -125,11 +135,16 @@ def test_stress(monkeypatch, maxshared, maxconnections, reset, seed):
     for thread in threads:
         thread.start()
     deadline = monotonic() + TIMEOUT
-    for thread in threads:
-        thread.join(max(0, deadline - monotonic()))
+    while any(thread.is_alive() for thread in threads):
+        # all threads can be waiting for connections that were not closed
+        gc.collect()
+        if monotonic() > deadline:
+            break
+        sleep(0.01)
 
     assert not problems
     assert not any(thread.is_alive() for thread in threads), "still waiting"
+    gc.collect()
     assert pool._connections == 0
     assert not pool._shared_cache
     assert not any(con._is_reserved() for con in pool._idle_cache)

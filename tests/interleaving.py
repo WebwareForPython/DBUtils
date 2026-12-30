@@ -217,6 +217,7 @@ class SwitchingCondition:
         """Acquire the lock, possibly after switching threads."""
         switch()
         self.wait_for_lock()
+        return True
 
     def release(self):
         """Release the lock."""

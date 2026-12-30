@@ -2659,6 +2659,74 @@ def test_finalizer_does_not_wait_for_pool(shareable, waiting):
     other.close()
 
 
+@pytest.mark.parametrize("shareable", [True, False])
+@pytest.mark.parametrize("blocking", [True, False])
+def test_get_connection_that_was_abandoned(shareable, blocking):
+    """Check that a connection is available that has not been returned yet."""
+    pool = PooledDB(
+        mock_row_db.Database(), maxshared=1, maxconnections=1,
+        blocking=blocking)
+    db = pool.dedicated_connection()
+    # simulate that another thread has just released the lock,
+    # but could not yet return the connection
+    pool._pool_lock._abandoned.append(db.close)
+    db = pool.connection(shareable)
+    assert not pool._pool_lock._abandoned
+    # the same if the connection is still in a transaction
+    db.begin()
+    pool._pool_lock._abandoned.append(db.close)
+    pool.connection(shareable)
+
+
+@pytest.mark.parametrize("own_thread", [True, False])
+def test_many_abandoned_connections(own_thread):
+    """Check that all connections are returned without a deep recursion."""
+    number = 1000
+    pool = PooledDB(mock_row_db.Database())
+    cons = [pool.connection() for _ in range(number)]
+    is_locked, may_continue = Event(), Event()
+
+    def use_pool():
+        with pool._lock:
+            is_locked.set()
+            assert may_continue.wait(5)
+
+    if own_thread:
+        with pool._lock:
+            cons.clear()
+    else:
+        thread = Thread(target=use_pool, daemon=True)
+        thread.start()
+        assert is_locked.wait(5)
+        cons.clear()
+        may_continue.set()
+        thread.join(5)
+    assert pool._connections == 0
+    assert len(pool._idle_cache) == number
+
+
+def test_late_finalizer_of_connection_in_use():
+    """Check that a connection is not closed when it is used again."""
+    database = mock_row_db.Database()
+    steady_cons = []
+
+    def pinger(_con):
+        # simulate that the finalizer of the connection is only run now,
+        # although that of its former user has already returned it
+        steady_cons[0].__del__()
+        return True
+
+    pool = PooledDB(database, maxshared=1, ping=pinger)
+    steady_cons.append(pool.dedicated_connection()._con)
+    for shareable in (False, True):
+        db = pool.connection(shareable)
+        assert db._con is steady_cons[0]
+        assert not db._con._con.closed
+        assert not shareable or db._con._shareable_again
+        db.cursor().execute('select')
+        db.close()
+
+
 def test_errors_when_returning_abandoned_connections():
     """Check that all connections are returned in spite of an error."""
     lock = PoolLock()
