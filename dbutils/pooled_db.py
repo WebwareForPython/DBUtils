@@ -348,6 +348,7 @@ class PooledDB:
                         except IndexError:  # else get a fresh connection
                             con = self.steady_connection()
                         else:
+                            con._pooled = False  # not needed when shared
                             con._ping_check()  # check this connection
                         # the connection must not keep the pool alive
                         con._shareable_again = WeakMethod(
@@ -389,9 +390,11 @@ class PooledDB:
                 except IndexError:  # else get a fresh connection
                     con = self.steady_connection()
                 else:
+                    con._pooled = False  # in case of an error
                     con._ping_check()  # check connection
+                pooled_con = PooledDedicatedDBConnection(self, con)
                 con._pooled = True
-                con = PooledDedicatedDBConnection(self, con)
+                con = pooled_con
                 self._connections += 1
         return con
 

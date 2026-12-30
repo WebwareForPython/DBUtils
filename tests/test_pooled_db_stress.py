@@ -6,7 +6,8 @@ independently of DBUtils, so that the following can be checked:
 
 * A connection is never newly shared while a transaction is open on it,
   or while a commit or rollback is running.
-* No thread waits forever for a connection.
+* No thread waits forever for a connection, and the locks are always acquired
+  in the same order.
 * All connections are returned to the pool, are not in a transaction then,
   and can be used again.
 
@@ -15,6 +16,7 @@ always indicates a real problem, even if it cannot be reproduced every time.
 Note that the seeds do not determine how the threads are scheduled.
 """
 
+import gc
 import sys
 from random import Random
 from threading import Thread
@@ -22,6 +24,7 @@ from time import monotonic
 
 import pytest
 
+from dbutils import pooled_db, steady_db
 from dbutils.pooled_db import PooledDB, SharedDBConnection
 
 from .mock_row_db import Error
@@ -55,10 +58,12 @@ def use_connection(pool, random):
 
 @pytest.fixture
 def switch_often():
-    """Let Python switch between the threads more often than usual."""
-    interval = sys.getswitchinterval()
+    """Switch between threads and collect garbage more often than usual."""
+    interval, threshold = sys.getswitchinterval(), gc.get_threshold()
     sys.setswitchinterval(1e-5)
+    gc.set_threshold(10)
     yield
+    gc.set_threshold(*threshold)
     sys.setswitchinterval(interval)
 
 
@@ -84,6 +89,18 @@ def test_stress(monkeypatch, maxshared, maxconnections, reset, seed):
         share(shared_con)
 
     monkeypatch.setattr(SharedDBConnection, 'share', checked_share)
+
+    class PoolLock(steady_db.SafeLock):
+        """Lock that checks whether a deadlock is possible."""
+
+        def acquire(self, *args, **kwargs):
+            # the state of a connection can be locked while the pool is locked,
+            # so this must never happen in the reverse order
+            if steady_db._thread_state.locks and not self._is_owned():
+                problems.append("wrong order of locks")
+            return super().acquire(*args, **kwargs)
+
+    monkeypatch.setattr(pooled_db, 'SafeLock', PoolLock)
 
     database = SlowDatabase(seed)
     pool = PooledDB(

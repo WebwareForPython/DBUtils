@@ -776,6 +776,15 @@ class SteadyDBConnection:
         self._working.clear()
         self._losses += 1
 
+    def _get_losses(self, con):
+        """Get the number of losses before a statement is executed.
+
+        If the given connection has already been replaced by another thread,
+        then the statement will be lost, so this returns an invalid number.
+        """
+        with self._transaction_lock:
+            return self._losses if self._con is con else -1
+
     def _finish_work(self, user, losses):
         """Note that a user has executed a statement.
 
@@ -894,6 +903,8 @@ class SteadyDBConnection:
             try:
                 getattr(old_con, method)()
             except self._failures as error:  # cannot end the transaction
+                if method == 'commit':
+                    self._commit_failed(old_con)
                 try:  # try to reopen the connection
                     con = self._create()
                 except Exception:
@@ -913,6 +924,8 @@ class SteadyDBConnection:
                     with self._transaction_lock:
                         self._working.update(self._committing)
                         self._committing.clear()
+                elif method == 'commit':
+                    self._commit_failed(old_con)
                 raise
             has_ended = True
             if method == 'commit':
@@ -921,13 +934,22 @@ class SteadyDBConnection:
             else:
                 rolled_back = old_con
         finally:
-            with self._transaction_lock:
-                # These have probably not been stored.  Even if the connection
-                # has been kept, the database can have rolled them back.
-                self._lost.update(self._active & self._committing)
-                self._committing.clear()
+            if self._committing:  # must have been interrupted
+                self._commit_failed(old_con)
             self._finish_ending(begun, has_ended, rolled_back)
             self._set_informed(user)
+
+    def _commit_failed(self, con):
+        """Note that a commit has failed on the given connection.
+
+        Even if the connection can be kept, the database can have rolled back
+        all changes, including those that have been made during the commit.
+        """
+        with self._transaction_lock:
+            self._lost.update(self._active & self._committing)
+            self._committing.clear()
+            if self._con is con:
+                self._set_lost()
 
     def _is_unsupported(self, error, method):
         """Check whether the error means that the method is not supported."""
@@ -1090,8 +1112,11 @@ class SteadyDBConnection:
         """Delete the steady connection."""
         # builtins (including Exceptions) might not exist anymore
         try:
-            # The garbage collector can also call this when a pooled connection
-            # has just been returned to the pool by another finalizer.
+            # The connection is not in the pool any more, and its lock must not
+            # be acquired here, so the pool must not be notified.
+            self._shareable_again = None
+            # This can also be called when a pooled connection has just been
+            # returned to the pool by another finalizer.
             if not self._pooled:
                 self._close()  # make sure the connection is closed
         except:  # noqa: E722, S110
@@ -1245,7 +1270,7 @@ class SteadyDBCursor:
             else:
                 self._check_con()
             old_con = self._cursor_con
-            self._losses = con._losses
+            self._losses = con._get_losses(old_con)
             overused = False
             try:
                 # check whether the connection has been used too often
@@ -1275,7 +1300,7 @@ class SteadyDBCursor:
                 except Exception:  # noqa: S110
                     pass
                 else:
-                    self._losses = con._losses
+                    self._losses = con._get_losses(old_con)
                     try:  # and try one more time to execute
                         result = self._execute(
                             cursor2, name, args, kwargs)

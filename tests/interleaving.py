@@ -135,10 +135,8 @@ class Scheduler:
                 self.is_repeatable = False
                 self.abort(last)
                 return
-        elif last in possible:
-            number = last
         else:
-            number = possible[0]
+            number = self.choose(possible, last)
         self.steps.append((possible, last, number))
         if number == last:
             return
@@ -150,6 +148,10 @@ class Scheduler:
                 worker.may_run.acquire()
                 if self.aborted:
                     raise Aborted
+
+    def choose(self, possible, last):
+        """Choose the next thread if this has not been predetermined."""
+        return last if last in possible else possible[0]
 
     def abort(self, last):
         """Stop all threads, called by the thread with the given number."""

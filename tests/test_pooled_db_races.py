@@ -140,6 +140,7 @@ class Client:
         self.in_transaction = False  # until the client itself has ended it
         self.is_ending = False
         self.joined = []  # clients that got the connection meanwhile
+        self.looked_at = None, None, []
         self.disturbed = False  # whether others have ended the transaction
         self.has_worked = False  # whether something can have been lost
         self.rows = []
@@ -153,11 +154,31 @@ class Client:
         """Get a connection from the pool."""
         self.con = con = pool.connection()
         self.steady_con = con._con
-        assert not con._con._con.ending, "shared during commit or rollback"
-        for other in self.get_others():
-            assert not other.in_transaction or other.is_ending, (
-                f"{self.name} joined {other.name} in a transaction")
-            other.joined.append(self.name)
+
+    def look_at(self, steady_con):
+        """Check the others when a connection is considered to be shareable.
+
+        If another client starts a transaction after this moment, then this
+        client counts as one that was already sharing the connection before.
+        """
+        problem = None
+        if steady_con._con.ending:
+            problem = "shared during commit or rollback"
+        others = [client for client in self.clients
+                  if client.con and client.steady_con is steady_con]
+        for other in others:
+            if other.in_transaction and not other.is_ending:
+                problem = f"{self.name} joined {other.name} in a transaction"
+        self.looked_at = steady_con, problem, [
+            other.joined for other in others]
+
+    def join(self, steady_con):
+        """Check whether the client may really share the connection."""
+        looked_at, problem, joined = self.looked_at
+        assert looked_at is steady_con, "shared without checking"
+        assert not problem, problem
+        for names in joined:
+            names.append(self.name)
 
     def begin(self):
         """Start a transaction."""
@@ -303,7 +324,27 @@ def run_scenario(
     monkeypatch.setattr(pooled_db, 'Condition', SwitchingCondition)
     options = {'maxshared': 1, 'maxconnections': 1, 'ping': 0, **options}
 
+    share = pooled_db.SharedDBConnection.share
+    is_reserved = steady_db.SteadyDBConnection._is_reserved
+
     def run(scheduler):
+
+        def checked_is_reserved(steady_con):
+            with steady_con._transaction_lock:
+                reserved = is_reserved(steady_con)
+                if not reserved and scheduler.running is not None:
+                    clients[scheduler.running].look_at(steady_con)
+                return reserved
+
+        def checked_share(shared_con):
+            if scheduler.running is not None:
+                clients[scheduler.running].join(shared_con.con)
+            share(shared_con)
+
+        monkeypatch.setattr(
+            pooled_db.SharedDBConnection, 'share', checked_share)
+        monkeypatch.setattr(
+            steady_db.SteadyDBConnection, '_is_reserved', checked_is_reserved)
         database = Database(failures)
         pool = PooledDB(database, blocking=True, **options)
         clients = []
