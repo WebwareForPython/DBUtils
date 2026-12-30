@@ -219,10 +219,12 @@ class PoolLock(SafeLock):
 
     def _return_soon(self):
         """Return abandoned connections as soon as this is safely possible."""
-        if (_thread_state.calls.number and not _thread_state.locks
+        state = _thread_state
+        if ((state.calls.number or state.locks) and not self._is_owned()
                 and self.acquire(blocking=False)):
-            # This thread is running a database operation that can take long,
-            # so let the threads waiting for a connection do it, if any.
+            # This thread cannot do it now, and it may be running a database
+            # operation that takes long, possibly while locking another pool.
+            # So let the threads waiting for a connection do it, if any.
             try:
                 self.condition.notify_all()
             finally:

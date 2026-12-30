@@ -265,7 +265,6 @@ class _DriverIterator:
 
     def __init__(self, iterator):
         self._iterator = iterator
-        self._get_next = iterator.__next__
 
     def __iter__(self):
         return self
@@ -276,7 +275,7 @@ class _DriverIterator:
         calls = state.calls
         calls.number += 1
         try:
-            return self._get_next()
+            return next(self._iterator)
         finally:
             calls.number -= 1
             if state.finalizers:

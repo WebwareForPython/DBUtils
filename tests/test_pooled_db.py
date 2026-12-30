@@ -2872,6 +2872,43 @@ def test_finalizers_do_not_call_driver_recursively(name, shareable):
 
 
 @pytest.mark.parametrize("shareable", [True, False])
+@pytest.mark.parametrize("nested", [True, False])
+def test_get_abandoned_connection_while_connecting(shareable, nested):
+    """Check that nobody waits for another pool that is just connecting."""
+    pool = PooledDB(
+        mock_row_db.Database(), maxshared=1, maxconnections=1, blocking=True)
+    abandoned = [pool.connection(shareable)]
+    abandoned[0].begin()
+    got = Event()
+
+    def connect():
+        db = pool.connection(shareable)
+        got.set()
+        db.close()
+
+    waiting = Thread(target=connect, daemon=True)
+    waiting.start()
+    while not pool._lock._waiters:
+        sleep(0.001)
+    results = []
+
+    def collect():
+        if nested:  # it can only be returned after releasing the lock
+            with pool._lock:
+                abandoned.clear()
+        else:
+            abandoned.clear()
+        results.append(got.wait(5))
+
+    database = mock_row_db.Database()
+    database.on_connect = collect
+    PooledDB(database).connection()
+    assert results == [True]
+    waiting.join(5)
+    assert not waiting.is_alive()
+
+
+@pytest.mark.parametrize("shareable", [True, False])
 @pytest.mark.parametrize("locked", [True, False])
 def test_get_abandoned_connection_during_long_statement(shareable, locked):
     """Check that nobody waits for a statement of the finalizing thread."""

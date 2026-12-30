@@ -1947,6 +1947,11 @@ def test_driver_attributes_and_arguments_are_kept():
                 raise ValueError
             return row
 
+        def __getattribute__(self, name):
+            if name == '__next__':  # next() does not need this
+                raise AttributeError(name)
+            return super().__getattribute__(name)
+
     class Cursor(dbapi.Cursor):
         fetch_size = 100
         nextset = None
