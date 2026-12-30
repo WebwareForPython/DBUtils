@@ -1912,3 +1912,18 @@ def test_begin_on_closed_connection():
     assert not db._transaction
     db.cursor().execute('select test')
     assert db._con.valid
+
+
+@pytest.mark.parametrize("name", ["old_con", "begun", "args"])
+def test_cursor_error_in_transaction_with_any_argument(name):
+    """Check that cursor arguments cannot hide the original error."""
+    db = steady_db_connect(dbapi)
+    db.begin()
+
+    def fail(**kwargs):
+        assert kwargs == {name: True}
+        raise dbapi.OperationalError
+
+    db._con.cursor = fail
+    with pytest.raises(dbapi.OperationalError):
+        db.cursor(**{name: True})

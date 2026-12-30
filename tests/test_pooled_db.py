@@ -1935,7 +1935,7 @@ def test_do_not_roll_back_connection_of_another_thread():
 
     def reconnect_and_fail():
         # simulate that the first thread could reconnect at this moment
-        first._con._replace(con, database.connect(), in_transaction=True)
+        first._con._replace(con, database.connect(), first._con._begun)
         first.begin()
         first.cursor().execute('insert', 'first')
         raise database.OperationalError
@@ -2163,6 +2163,66 @@ def test_not_shared_during_recovery_after_other_rollback(failing, available):
     pool.connection()
 
 
+@pytest.mark.parametrize("failing", ["execute", "cursor", "commit"])
+@pytest.mark.parametrize("available", [True, False])
+def test_recovery_keeps_new_transaction_of_other_thread(failing, available):
+    """Check that a transaction started during the recovery is not lost."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    con = first._con._con
+    methods = {name: getattr(con, name) for name in ('cursor', 'commit')}
+
+    def begin():
+        # simulate that this happens while the first thread is reconnecting
+        for name, method in methods.items():
+            setattr(con, name, method)
+        second.rollback()
+        second.begin()
+        second.cursor().execute('insert', 'second')
+        database.available = available
+
+    database.on_connect = begin
+    fail_in_transaction(database, first, failing)
+    assert database.on_connect is None
+    assert first._con._con is con
+    assert first._con._transaction
+    second.commit()
+    assert not first._con._transaction
+    assert database.rows == ['second']
+
+
+@pytest.mark.parametrize("failing", ["execute", "cursor", "commit"])
+@pytest.mark.parametrize("available", [True, False])
+def test_recovery_keeps_connection_of_other_thread(failing, available):
+    """Check that a connection replaced during the recovery is kept."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    steady_con = first._con
+    con = steady_con._con
+    rollbacks = []
+    con.rollback = lambda: rollbacks.append(con)
+    new_con = database.connect()
+
+    def replace():
+        # simulate that the second thread could reconnect at this moment,
+        # and that it then makes changes without having called begin()
+        steady_con._replace(con, new_con, steady_con._begun)
+        new_con.cursor().execute('insert', 'second')
+        database.available = available
+
+    database.on_connect = replace
+    fail_in_transaction(database, first, failing)
+    assert database.on_connect is None
+    assert steady_con._con is new_con
+    assert not rollbacks
+    second.commit()
+    assert database.rows == ['second']
+
+
 @pytest.mark.parametrize("operation", ["execute", "cursor"])
 @pytest.mark.parametrize("available", [True, False])
 def test_no_recovery_when_transaction_was_ended_by_other_thread(
@@ -2366,7 +2426,7 @@ def test_do_not_replace_new_connection_after_error_in_transaction():
 
     def replace_and_begin():
         # simulate that the first thread could reconnect at this moment
-        first._con._replace(con, database.connect(), in_transaction=True)
+        first._con._replace(con, database.connect(), first._con._begun)
         first.begin()
         first.cursor().execute('insert', 'first')
 

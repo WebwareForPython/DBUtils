@@ -402,21 +402,21 @@ class SteadyDBConnection:
         self._ended = self._begun
         self._transaction = self._changing > 0
 
-    def _replace(self, old_con, con, in_transaction=False):
+    def _replace(self, old_con, con, begun=None):
         """Replace the old database connection with the given new one.
 
         Other threads can share this connection and may already have replaced
         the old one.  In this case, their connection must be kept, since it can
-        already be in use.  The old connection must also be kept if another
-        thread has started a transaction on it, unless the current thread is
-        in that transaction as well (or is just ending it).
+        already be in use.  The old connection must also be kept if it is in
+        a transaction, unless this is the given one that has failed.
 
         Returns whether the connection has been replaced.  If this is not the
         case, then the new connection has been closed.
         """
         with self._transaction_lock:
             replace = self._con is old_con and (
-                in_transaction or not self._transaction)
+                not self._transaction if begun is None
+                else self._begun == begun)
             if replace:
                 self._set_con(con)
         with suppress(Exception):
@@ -616,15 +616,17 @@ class SteadyDBConnection:
         with self._transaction_lock:
             return self._begun if self._begun > self._ended else 0
 
-    def _start_change(self, con=None):
+    def _start_change(self, con=None, begun=None):
         """Mark the connection while a transaction is started or ended.
 
         Returns the last transaction that has been started until now.  If a
-        database connection is given, but another thread has already replaced
-        it, then nothing is changed and None is returned.
+        connection and transaction are given, but another thread has already
+        replaced the connection or started another transaction, then nothing
+        is changed and None is returned.
         """
         with self._transaction_lock:
-            if con is not None and self._con is not con:
+            if con is not None and (
+                    self._con is not con or self._begun != begun):
                 return None
             self._changing += 1
             self._transaction = True
@@ -685,11 +687,11 @@ class SteadyDBConnection:
                 try:  # try to reopen the connection
                     con = self._create()
                 except Exception:
-                    self._abandon_transaction(old_con)
+                    self._abandon_transaction(old_con, begun)
                     has_ended = True
                 else:
                     has_ended = True  # even if this is interrupted
-                    self._replace(old_con, con, in_transaction=True)
+                    self._replace(old_con, con, begun)
                 raise error  # re-raise the original error
             except Exception as error:
                 # there is nothing to end if transactions are not supported
@@ -736,16 +738,16 @@ class SteadyDBConnection:
         else:
             cancel()
 
-    def _abandon_transaction(self, con):
+    def _abandon_transaction(self, con, begun):
         """End a transaction after an error if reconnecting has failed.
 
         The old connection stays in use in this case.  If it is still alive,
         then the transaction is still open on it, so it must be rolled back.
         If this is not possible either, then the connection is closed.
-        Nothing needs to be done if another thread has already replaced it.
+        Nothing must be done if another thread has already replaced it or
+        has started another transaction on it.
         """
-        begun = self._start_change(con)
-        if begun is None:
+        if self._start_change(con, begun) is None:
             return
         has_ended = False
         try:
@@ -757,13 +759,14 @@ class SteadyDBConnection:
         finally:
             self._finish_ending(begun, has_ended)
 
-    def _recover(self, old_con, begun, *args, **kwargs):
+    def _recover(self, old_con, begun, args, kwargs):
         """Recover from an error in the given transaction.
 
         The connection is replaced if this is possible, otherwise the
         transaction is ended.  If another thread sharing the connection has
         already ended it, then nothing is done, since the connection can now
-        be used in a transaction of yet another thread.
+        be used in another transaction.  This is checked again at the end,
+        since reconnecting can take some time.
 
         The connection stays marked while this is running, even if another
         thread sharing it calls rollback() meanwhile, and it is also not shared
@@ -789,10 +792,10 @@ class SteadyDBConnection:
                     with suppress(Exception):
                         con.close()
                 else:
-                    if self._replace(old_con, con, in_transaction=True):
+                    if self._replace(old_con, con, begun):
                         return cursor, con
                     return None
-            self._abandon_transaction(old_con)
+            self._abandon_transaction(old_con, begun)
             return None
         finally:
             with self._transaction_lock:
@@ -834,7 +837,7 @@ class SteadyDBConnection:
             if not overused and not self._fatal_check(error):
                 raise
             if transaction:
-                self._recover(old_con, begun, *args, **kwargs)
+                self._recover(old_con, begun, args, kwargs)
                 raise
             try:  # try to reopen the connection
                 con = self._create()
@@ -1031,7 +1034,7 @@ class SteadyDBCursor:
                     raise
                 if transaction:
                     recovered = con._recover(
-                        old_con, begun, *self._args, **self._kwargs)
+                        old_con, begun, self._args, self._kwargs)
                     if recovered:
                         self._set_cursor(*recovered)
                     raise
