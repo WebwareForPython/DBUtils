@@ -114,7 +114,7 @@ def test_stress(monkeypatch, maxshared, maxconnections, reset, seed):
     assert not any(thread.is_alive() for thread in threads), "still waiting"
     assert pool._connections == 0
     assert not pool._shared_cache
-    assert not any(con._transaction for con in pool._idle_cache)
+    assert not any(con._is_reserved() for con in pool._idle_cache)
     assert not any(con._con.transaction for con in pool._idle_cache)
 
     # all idle connections must be usable, even after all of these errors

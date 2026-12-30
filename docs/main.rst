@@ -308,6 +308,9 @@ You can change this behavior by setting the ``closeable`` parameter.
     suspended until the end of the transaction, and that the connection
     will be rolled back before being reused by the same thread.
 
+    You should also explicitly end transactions, particularly after an error,
+    as explained under `Errors in transactions`_ below.
+
 By setting the ``threadlocal`` parameter to ``threading.local``, getting
 connections may become a bit faster, but this may not work in all
 environments (for instance, ``mod_wsgi`` is known to cause problems
@@ -440,6 +443,9 @@ You can also use context managers for simpler code::
     with other threads, that the transparent reopening will be suspended
     until the end of the transaction, and that the connection will be rolled
     back before being given back to the connection pool.
+
+    You should also explicitly end transactions, particularly after an error,
+    as explained under `Errors in transactions`_ below.
 
 
 Advanced Usage
@@ -576,6 +582,52 @@ integer value and the SQL statement or the callable::
     you really need it. Also keep in mind that an SQL statement executed for
     checking a connection can start a transaction on the database server
     when the connection does not run in autocommit mode.
+
+
+Errors in transactions
+----------------------
+When an error occurs in a transaction that you have started with ``begin()``,
+it is always raised to your application, and the statement is not repeated.
+If the error belongs to the ``failures``, the connection may also have been
+replaced with a new one. In this case, everything that has been done in the
+transaction is lost, and you must repeat it from the start.
+
+Therefore, always end the transaction with ``rollback()`` after an error, also
+when the ``commit()`` itself has failed::
+
+    db = pool.connection()
+    try:
+        db.begin()
+        try:
+            with db.cursor() as cur:
+                cur.execute(...)
+                cur.execute(...)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    finally:
+        db.close()
+
+Do not just continue after such an error. The following statements could be
+executed on a new connection, so that only the last part of your transaction
+would be stored by the next ``commit()``.
+
+Note that using the connection as a context manager does not start or commit
+a transaction when you get the connection from ``PooledDB``. It only returns
+the connection to the pool at the end.
+
+If you are using shared connections (``maxshared``), also note the following:
+
+* After an error in a transaction, ``PooledDB`` does not share the connection
+  with further threads until ``rollback()`` or ``commit()`` has been called
+  or the connection has been returned to the pool by all threads using it.
+  If you forget this, other threads may have to wait or get an error because
+  there are too many connections.
+* If several threads are already sharing a connection when one of them calls
+  ``begin()``, they continue to share it. What the other threads do is then
+  part of the same transaction, and they can also commit it or roll it back.
+  Use a dedicated connection for your transactions if this can be a problem.
 
 
 Session settings and transactions

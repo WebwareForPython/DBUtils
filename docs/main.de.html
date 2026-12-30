@@ -44,15 +44,16 @@
 <ul>
 <li><p><a class="reference internal" href="#steuerung-der-ausfallsicherung" id="toc-entry-16">Steuerung der Ausfallsicherung</a></p></li>
 <li><p><a class="reference internal" href="#prufung-der-verbindungen" id="toc-entry-17">Prüfung der Verbindungen</a></p></li>
-<li><p><a class="reference internal" href="#sitzungseinstellungen-und-transaktionen" id="toc-entry-18">Sitzungseinstellungen und Transaktionen</a></p></li>
+<li><p><a class="reference internal" href="#fehler-in-transaktionen" id="toc-entry-18">Fehler in Transaktionen</a></p></li>
+<li><p><a class="reference internal" href="#sitzungseinstellungen-und-transaktionen" id="toc-entry-19">Sitzungseinstellungen und Transaktionen</a></p></li>
 </ul>
 </li>
-<li><p><a class="reference internal" href="#anmerkungen" id="toc-entry-19">Anmerkungen</a></p></li>
-<li><p><a class="reference internal" href="#zukunft" id="toc-entry-20">Zukunft</a></p></li>
-<li><p><a class="reference internal" href="#fehlermeldungen-und-feedback" id="toc-entry-21">Fehlermeldungen und Feedback</a></p></li>
-<li><p><a class="reference internal" href="#links" id="toc-entry-22">Links</a></p></li>
-<li><p><a class="reference internal" href="#autoren" id="toc-entry-23">Autoren</a></p></li>
-<li><p><a class="reference internal" href="#copyright-und-lizenz" id="toc-entry-24">Copyright und Lizenz</a></p></li>
+<li><p><a class="reference internal" href="#anmerkungen" id="toc-entry-20">Anmerkungen</a></p></li>
+<li><p><a class="reference internal" href="#zukunft" id="toc-entry-21">Zukunft</a></p></li>
+<li><p><a class="reference internal" href="#fehlermeldungen-und-feedback" id="toc-entry-22">Fehlermeldungen und Feedback</a></p></li>
+<li><p><a class="reference internal" href="#links" id="toc-entry-23">Links</a></p></li>
+<li><p><a class="reference internal" href="#autoren" id="toc-entry-24">Autoren</a></p></li>
+<li><p><a class="reference internal" href="#copyright-und-lizenz" id="toc-entry-25">Copyright und Lizenz</a></p></li>
 </ul>
 </nav>
 <section id="zusammenfassung">
@@ -338,6 +339,8 @@ endet. Sie können dieses Verhalten ändern, indem Sie den Parameter namens
 das transparente Neueröffnen von Verbindungen bis zum Ende der Transaktion
 ausgesetzt wird, und dass die Verbindung zurückgerollt wird, bevor sie vom
 gleichen Thread erneut benutzt wird.</p>
+<p>Sie sollten Transaktionen auch explizit beenden, insbesondere nach einem
+Fehler, wie weiter unten unter <a class="reference internal" href="#fehler-in-transaktionen">Fehler in Transaktionen</a> beschrieben.</p>
 </aside>
 <p>Das Holen einer Verbindung kann etwas beschleunigt werden, indem man den
 Parameter <span class="docutils literal">threadlocal</span> auf <span class="docutils literal">threading.local</span> setzt; dies könnte aber in
@@ -463,6 +466,8 @@ dass die Verbindung nicht mehr mit anderen Threads geteilt wird, dass das
 transparente Neueröffnen von Verbindungen bis zum Ende der Transaktion
 ausgesetzt wird, und dass die Verbindung zurückgerollt wird, bevor sie
 wieder an den Verbindungspool zurückgegeben wird.</p>
+<p>Sie sollten Transaktionen auch explizit beenden, insbesondere nach einem
+Fehler, wie weiter unten unter <a class="reference internal" href="#fehler-in-transaktionen">Fehler in Transaktionen</a> beschrieben.</p>
 </aside>
 </section>
 </section>
@@ -594,6 +599,51 @@ oder <span class="docutils literal">ping=7</span> kombinieren sollten. Bedenken 
 Prüfung ausgeführter SQL-Befehl eine Transaktion auf dem Datenbankserver
 starten kann, wenn die Verbindung nicht im Autocommit-Modus läuft.</p>
 </aside>
+</section>
+<section id="fehler-in-transaktionen">
+<h3>Fehler in Transaktionen</h3>
+<p>Wenn in einer Transaktion, die Sie mit <span class="docutils literal">begin()</span> gestartet haben, ein Fehler
+auftritt, dann wird dieser immer an Ihre Anwendung gemeldet, und der Befehl wird
+nicht wiederholt. Gehört der Fehler zu den <span class="docutils literal">failures</span>, dann kann außerdem die
+Verbindung durch eine neue ersetzt worden sein. In diesem Fall ist alles
+verloren, was in der Transaktion gemacht wurde, und Sie müssen sie von Anfang
+an wiederholen.</p>
+<p>Beenden Sie daher die Transaktion nach einem Fehler immer mit <span class="docutils literal">rollback()</span>,
+auch wenn das <span class="docutils literal">commit()</span> selbst fehlgeschlagen ist:</p>
+<pre class="literal-block">db = pool.connection()
+try:
+    db.begin()
+    try:
+        with db.cursor() as cur:
+            cur.execute(...)
+            cur.execute(...)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+finally:
+    db.close()</pre>
+<p>Machen Sie nach einem solchen Fehler nicht einfach weiter. Die folgenden
+Befehle könnten auf einer neuen Verbindung ausgeführt werden, so dass mit dem
+nächsten <span class="docutils literal">commit()</span> nur der letzte Teil Ihrer Transaktion gespeichert würde.</p>
+<p>Beachten Sie, dass die Verwendung der Verbindung als Kontextmanager keine
+Transaktion startet oder abschließt, wenn Sie die Verbindung von <span class="docutils literal">PooledDB</span>
+erhalten haben. Die Verbindung wird dadurch am Ende nur an den Pool
+zurückgegeben.</p>
+<p>Wenn Sie gemeinsam genutzte Verbindungen verwenden (<span class="docutils literal">maxshared</span>), beachten
+Sie bitte auch Folgendes:</p>
+<ul class="simple">
+<li><p>Nach einem Fehler in einer Transaktion teilt <span class="docutils literal">PooledDB</span> die Verbindung erst
+dann wieder mit weiteren Threads, wenn <span class="docutils literal">rollback()</span> oder <span class="docutils literal">commit()</span>
+aufgerufen wurde oder alle Threads, die sie benutzen, sie an den Pool
+zurückgegeben haben. Wenn Sie dies vergessen, müssen andere Threads eventuell
+warten oder erhalten einen Fehler, weil es zu viele Verbindungen gibt.</p></li>
+<li><p>Wenn sich bereits mehrere Threads eine Verbindung teilen und einer davon
+<span class="docutils literal">begin()</span> aufruft, dann teilen sie sich diese auch weiterhin. Was die
+anderen Threads tun, ist dann Teil derselben Transaktion, und sie können diese
+auch abschließen oder zurückrollen. Verwenden Sie eine dedizierte Verbindung
+für Ihre Transaktionen, wenn dies ein Problem sein kann.</p></li>
+</ul>
 </section>
 <section id="sitzungseinstellungen-und-transaktionen">
 <h3>Sitzungseinstellungen und Transaktionen</h3>

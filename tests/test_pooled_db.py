@@ -1454,30 +1454,13 @@ def test_shared_when_transaction_has_ended(dbapi, method, fails):
     ending.join(5)
     assert not ending.is_alive()
     assert len(errors) == fails
+    if fails and method == 'commit':
+        # the first thread is still expected to call rollback()
+        waiting.join(0.1)
+        assert waiting.is_alive()
+        assert not shared
+        db.rollback()
     # then it is shared, although the first thread has not closed it
-    waiting.join(5)
-    assert not waiting.is_alive()
-    assert len(shared) == 1
-    assert shared[0]._con is con
-
-
-def test_shared_when_closed_after_transaction_while_still_shared(dbapi):
-    """Check that waiting threads are also woken up by a partial unshare."""
-    pool = PooledDB(dbapi, maxshared=1, maxconnections=1, blocking=True)
-    is_waiting = signal_waiting(pool)
-    db1 = pool.connection()
-    db2 = pool.connection()
-    con = db1._con
-    assert db2._con is con
-    db1.begin()
-    shared = []
-    waiting = Thread(
-        target=lambda: shared.append(pool.connection()), daemon=True)
-    waiting.start()
-    assert is_waiting.wait(5)
-    # end the transaction in the same way as when a statement has failed
-    con._abandon_transaction(con._con)
-    db1.close()
     waiting.join(5)
     assert not waiting.is_alive()
     assert len(shared) == 1
@@ -1961,6 +1944,155 @@ def test_do_not_roll_back_connection_of_another_thread():
     assert database.rows == ['first']
 
 
+def fail_in_transaction(database, db, failing):
+    """Let an operation in a transaction fail on the given connection."""
+    con = db._con._con
+    db.begin()
+    cursor = db.cursor()
+    cursor.execute('insert', 'lost')
+    if failing == 'execute':
+        con.failing = ('select',)
+        with pytest.raises(database.OperationalError):
+            cursor.execute('select')
+    else:
+        setattr(con, failing, fail_with(database.OperationalError))
+        with pytest.raises(database.OperationalError):
+            getattr(db, failing)()
+
+
+@pytest.mark.parametrize("end", ["rollback", "commit", "close"])
+@pytest.mark.parametrize("state", ["replaced", "kept", "broken"])
+@pytest.mark.parametrize("failing", ["execute", "cursor", "commit"])
+def test_not_shared_until_error_in_transaction_is_handled(
+        failing, state, end):
+    """Check that a rollback after an error affects no other transaction."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1, ping=0)
+    first = pool.connection()
+    con = first._con._con
+    if state != 'replaced':
+        database.available = False
+    if state == 'broken':
+        con.rollback = fail_with(database.OperationalError)
+    fail_in_transaction(database, first, failing)
+    assert (first._con._con is con) == (state != 'replaced')
+    assert con.closed == (state != 'kept')
+    database.available = True
+    # the first thread can still react to the error with a rollback
+    with pytest.raises(TooManyConnectionsError):
+        pool.connection()
+    con.failing = ()
+    if failing == 'commit':
+        con.commit = lambda: None
+    if end == 'commit' and state == 'broken':
+        with pytest.raises(database.OperationalError):
+            first.commit()
+        with pytest.raises(TooManyConnectionsError):
+            pool.connection()
+        first.rollback()
+    else:
+        getattr(first, end)()
+    # now it can be shared again
+    second = pool.connection()
+    con = second._con._con
+    if failing == 'cursor' and state == 'kept':
+        del con.cursor
+    elif failing == 'commit' and state == 'kept':
+        del con.commit
+    second.begin()
+    second.cursor().execute('insert', 'second')
+    second.commit()
+    assert database.rows == ['second']
+
+
+def test_failed_commit_after_failed_statement():
+    """Check that a rollback is expected after any error."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    db = pool.connection()
+    fail_in_transaction(database, db, 'execute')
+    db._con._con.commit = fail_with(database.OperationalError)
+    with pytest.raises(database.OperationalError):
+        db.commit()
+    with pytest.raises(TooManyConnectionsError):
+        pool.connection()
+    db.rollback()
+    pool.connection()
+
+
+@pytest.mark.parametrize("method", ["rollback", "commit"])
+def test_wait_until_error_in_transaction_is_handled(method):
+    """Check that waiting threads get the connection after the reaction."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1, blocking=True)
+    is_waiting = signal_waiting(pool)
+    first = pool.connection()
+    fail_in_transaction(database, first, 'execute')
+    shared = []
+    waiting = Thread(
+        target=lambda: shared.append(pool.connection()), daemon=True)
+    waiting.start()
+    assert is_waiting.wait(5)
+    getattr(first, method)()
+    waiting.join(5)
+    assert not waiting.is_alive()
+    assert shared[0]._con is first._con
+
+
+def test_prefer_connection_without_error_in_transaction():
+    """Check that another connection is shared after such an error."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=2, maxconnections=2)
+    first = pool.connection()
+    second = pool.connection()
+    assert first._con is not second._con
+    fail_in_transaction(database, first, 'execute')
+    # even if it is then shared more often than the other connection
+    others = [pool.connection() for _ in range(3)]
+    assert all(other._con is second._con for other in others)
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_shareable_after_returning_connection_with_error(reset):
+    """Check that a returned connection does not stay reserved."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1, reset=reset)
+    db = pool.connection()
+    fail_in_transaction(database, db, 'execute')
+    db.close()
+    first = pool.connection()
+    assert pool.connection()._con is first._con
+
+
+def test_error_during_rollback_of_another_thread():
+    """Check that only a later rollback counts as reaction to an error."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    con = first._con._con
+    rollback = con.rollback
+
+    def fail_and_rollback():
+        # simulate that a statement of the first thread fails meanwhile
+        con.rollback = rollback
+        cursor = first.cursor()
+        con.failing = ('select',)
+        with pytest.raises(database.OperationalError):
+            cursor.execute('select')
+        rollback()
+
+    con.rollback = fail_and_rollback
+    first.begin()
+    with pytest.raises(database.ProgrammingError):
+        # the connection has been replaced in the meantime
+        second.rollback()
+    with pytest.raises(TooManyConnectionsError):
+        pool.connection()
+    first.rollback()
+    pool.connection()
+
+
 def test_do_not_end_transaction_after_late_replacement():
     """Check that another thread can replace the connection at any time."""
     database = mock_row_db.Database()
@@ -2266,10 +2398,8 @@ def test_shared_db_connection_share_and_unshare(dbapi):
 
 def test_shared_db_connection_compare(dbapi):
     """Check that shared connections are ordered by transaction and shares."""
-    con1 = SharedDBConnection(dbapi.connect())
-    con1.con._transaction = False
-    con2 = SharedDBConnection(dbapi.connect())
-    con2.con._transaction = False
+    con1 = SharedDBConnection(SteadyDBConnection(dbapi))
+    con2 = SharedDBConnection(SteadyDBConnection(dbapi))
     # connections with the same number of shares are ranked equally
     assert not con1 < con2
     assert not con2 < con1
@@ -2280,7 +2410,7 @@ def test_shared_db_connection_compare(dbapi):
     assert con1 <= con2
     assert not con1 >= con2
     # but connections in a transaction always come last
-    con1.con._transaction = True
+    con1.con.begin()
     assert not con1 < con2
     assert con2 < con1
     assert con1 > con2

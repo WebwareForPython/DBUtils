@@ -334,6 +334,9 @@ endet. Sie können dieses Verhalten ändern, indem Sie den Parameter namens
     ausgesetzt wird, und dass die Verbindung zurückgerollt wird, bevor sie vom
     gleichen Thread erneut benutzt wird.
 
+    Sie sollten Transaktionen auch explizit beenden, insbesondere nach einem
+    Fehler, wie weiter unten unter `Fehler in Transaktionen`_ beschrieben.
+
 Das Holen einer Verbindung kann etwas beschleunigt werden, indem man den
 Parameter ``threadlocal`` auf ``threading.local`` setzt; dies könnte aber in
 einigen Umgebungen nicht funktionieren (es ist zum Beispiel bekannt, dass
@@ -484,6 +487,9 @@ Sie können dies auch durch Verwendung von Kontext-Managern vereinfachen::
     ausgesetzt wird, und dass die Verbindung zurückgerollt wird, bevor sie
     wieder an den Verbindungspool zurückgegeben wird.
 
+    Sie sollten Transaktionen auch explizit beenden, insbesondere nach einem
+    Fehler, wie weiter unten unter `Fehler in Transaktionen`_ beschrieben.
+
 
 Besonderheiten bei der Benutzung
 ================================
@@ -630,6 +636,56 @@ ganzzahligen Wert und dem SQL-Befehl oder der Funktion an::
     oder ``ping=7`` kombinieren sollten. Bedenken Sie außerdem, dass ein zur
     Prüfung ausgeführter SQL-Befehl eine Transaktion auf dem Datenbankserver
     starten kann, wenn die Verbindung nicht im Autocommit-Modus läuft.
+
+
+Fehler in Transaktionen
+-----------------------
+Wenn in einer Transaktion, die Sie mit ``begin()`` gestartet haben, ein Fehler
+auftritt, dann wird dieser immer an Ihre Anwendung gemeldet, und der Befehl wird
+nicht wiederholt. Gehört der Fehler zu den ``failures``, dann kann außerdem die
+Verbindung durch eine neue ersetzt worden sein. In diesem Fall ist alles
+verloren, was in der Transaktion gemacht wurde, und Sie müssen sie von Anfang
+an wiederholen.
+
+Beenden Sie daher die Transaktion nach einem Fehler immer mit ``rollback()``,
+auch wenn das ``commit()`` selbst fehlgeschlagen ist::
+
+    db = pool.connection()
+    try:
+        db.begin()
+        try:
+            with db.cursor() as cur:
+                cur.execute(...)
+                cur.execute(...)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    finally:
+        db.close()
+
+Machen Sie nach einem solchen Fehler nicht einfach weiter. Die folgenden
+Befehle könnten auf einer neuen Verbindung ausgeführt werden, so dass mit dem
+nächsten ``commit()`` nur der letzte Teil Ihrer Transaktion gespeichert würde.
+
+Beachten Sie, dass die Verwendung der Verbindung als Kontextmanager keine
+Transaktion startet oder abschließt, wenn Sie die Verbindung von ``PooledDB``
+erhalten haben. Die Verbindung wird dadurch am Ende nur an den Pool
+zurückgegeben.
+
+Wenn Sie gemeinsam genutzte Verbindungen verwenden (``maxshared``), beachten
+Sie bitte auch Folgendes:
+
+* Nach einem Fehler in einer Transaktion teilt ``PooledDB`` die Verbindung erst
+  dann wieder mit weiteren Threads, wenn ``rollback()`` oder ``commit()``
+  aufgerufen wurde oder alle Threads, die sie benutzen, sie an den Pool
+  zurückgegeben haben. Wenn Sie dies vergessen, müssen andere Threads eventuell
+  warten oder erhalten einen Fehler, weil es zu viele Verbindungen gibt.
+* Wenn sich bereits mehrere Threads eine Verbindung teilen und einer davon
+  ``begin()`` aufruft, dann teilen sie sich diese auch weiterhin. Was die
+  anderen Threads tun, ist dann Teil derselben Transaktion, und sie können diese
+  auch abschließen oder zurückrollen. Verwenden Sie eine dedizierte Verbindung
+  für Ihre Transaktionen, wenn dies ein Problem sein kann.
 
 
 Sitzungseinstellungen und Transaktionen

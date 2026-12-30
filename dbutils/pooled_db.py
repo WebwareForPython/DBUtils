@@ -355,15 +355,16 @@ class PooledDB:
                     # only look at it, but leave it in the shared cache
                     # as long as we may still have to wait for it
                     con = self._shared_cache[0]
-                    if con.con._transaction:
-                        # do not share connections which are in a transaction,
+                    if con.con._is_reserved():
+                        # do not share connections which are in a transaction
+                        # (or waiting for a rollback after an error in it),
                         # wait until the situation has changed and start over,
                         # since by then the connection may have become idle
                         # and been removed from the shared cache altogether
                         self._wait_for_transaction()
                         continue
                     con.con._ping_check()  # check the underlying connection
-                    if con.con._transaction:
+                    if con.con._is_reserved():
                         # another thread has started a transaction meanwhile
                         continue
                     del self._shared_cache[0]  # get it
@@ -402,8 +403,6 @@ class PooledDB:
                 # try to remove it from shared cache
                 with suppress(ValueError):  # if pool has already been closed
                     self._shared_cache.remove(con)
-            else:  # others still use it, but it may be shareable again
-                self._lock.notify_all()
         if not shared:  # connection has become idle,
             self.cache(con.con)  # so add it to the idle cache
 
@@ -466,7 +465,7 @@ class PooledDB:
             # When a transaction ends, it is first marked as ended before
             # looking for waiting threads, so either we notice this here,
             # or this thread is noticed there and will be notified.
-            if all(con.con._is_in_transaction()
+            if all(con.con._is_reserved()
                     for con in self._shared_cache):
                 self._wait_lock()
         finally:
@@ -543,9 +542,10 @@ class SharedDBConnection:
 
     def __lt__(self, other):
         """Check whether this connection should come before the other one."""
-        if self.con._transaction == other.con._transaction:
+        reserved = self.con._is_reserved()
+        if reserved == other.con._is_reserved():
             return self.shared < other.shared
-        return not self.con._transaction
+        return not reserved
 
     def __eq__(self, other):
         """Check whether this connection is the same as the other one."""

@@ -208,6 +208,8 @@ class SteadyDBConnection:
         self._ended = 0  # the last of these that has been ended
         self._changing = 0  # number of threads starting or ending one now
         self._broken = False  # whether it had to be closed after an error
+        # whether a rollback can still follow after an error in a transaction
+        self._unresolved = False
         # proper initialization of the connection
         try:
             self._creator = creator.connect
@@ -398,7 +400,6 @@ class SteadyDBConnection:
         self._broken = False
         self._usage = 0
         self._ended = self._begun
-        # must come last, since PooledDB can then share the connection
         self._transaction = self._changing > 0
 
     def _replace(self, old_con, con, in_transaction=False):
@@ -467,6 +468,8 @@ class SteadyDBConnection:
                 self.rollback()
         if self._transaction:
             self._close(broken=True)
+        with self._transaction_lock:
+            self._unresolved = False  # nobody uses the connection any more
 
     def _ping_check(self, ping=1, reconnect=True):
         """Check whether the connection is still alive.
@@ -565,6 +568,10 @@ class SteadyDBConnection:
         During a transaction, connections won't be transparently
         replaced, and all errors will be raised to the application.
 
+        You should always end the transaction with commit() or rollback(),
+        particularly also after an error, even if the connection has been
+        replaced.  PooledDB does not share the connection until then.
+
         If the underlying driver supports this method, it will be called
         with the given parameters (e.g. for distributed transactions).
         """
@@ -587,15 +594,30 @@ class SteadyDBConnection:
                 self._begun += 1
                 self._transaction = True
 
-    def _is_in_transaction(self):
-        """Check whether the connection is in a transaction.
+    def _is_reserved(self):
+        """Check whether the connection must not be shared with other threads.
 
-        Contrary to only reading the mark, this guarantees that everything done
-        by the current thread before is visible to a thread that changes the
-        mark afterwards, even if Python is running without the GIL.
+        This is the case while it is in a transaction, and also after an error
+        in a transaction until the application has reacted to it.
+
+        Contrary to only reading the marks, this guarantees that everything
+        done by the current thread before is visible to a thread that changes
+        the marks afterwards, even if Python is running without the GIL.
         """
         with self._transaction_lock:
-            return self._transaction
+            return self._transaction or self._unresolved
+
+    def _set_unresolved(self, unresolved=True):
+        """Set whether the application must still react to an error.
+
+        After an error in a transaction, the application will usually call
+        rollback(), even if we have already ended the transaction.  Therefore,
+        the connection must not be shared until then.  Otherwise, this could
+        roll back a transaction that another thread has started meanwhile.
+        This does not suspend the failover mechanism.
+        """
+        with self._transaction_lock:
+            self._unresolved = unresolved
 
     def _start_change(self, con=None):
         """Mark the connection while a transaction is started or ended.
@@ -641,14 +663,18 @@ class SteadyDBConnection:
         if self._broken:  # the transaction has already been lost
             if method == 'commit':
                 raise self._failure
+            self._set_unresolved(False)
             return
         begun = self._start_change()
+        self._set_unresolved(False)
         has_ended = False
         old_con = self._con
         try:
             try:
                 getattr(old_con, method)()
             except self._failures as error:  # cannot end the transaction
+                if method == 'commit':
+                    self._set_unresolved()
                 try:  # try to reopen the connection
                     con = self._create()
                 except Exception:
@@ -680,7 +706,8 @@ class SteadyDBConnection:
         """Commit any pending transaction.
 
         If this fails, you should call rollback() or close the connection.
-        Until then, it can still be in the transaction and is treated so.
+        Until then, it can still be in the transaction and is treated so,
+        and PooledDB does not share it with other threads.
         """
         self._end_transaction('commit')
 
@@ -753,6 +780,8 @@ class SteadyDBConnection:
             # otherwise the application can veto the failover mechanism
             if not overused and not self._fatal_check(error):
                 raise
+            if transaction:
+                self._set_unresolved()
             try:  # try to reopen the connection
                 con = self._create()
             except Exception:  # noqa: S110
@@ -947,7 +976,9 @@ class SteadyDBCursor:
                 if not overused and (
                         self._no_failover or not con._fatal_check(error)):
                     raise
-                if not transaction:
+                if transaction:
+                    con._set_unresolved()
+                else:
                     try:
                         cursor2, old_con = con._cursor(
                             *self._args, **self._kwargs)  # open new cursor
