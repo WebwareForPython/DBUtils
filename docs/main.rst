@@ -651,11 +651,18 @@ because there are too many connections.
 
       db = pool.dedicated_connection()
 
-If your transaction has been lost because others have rolled it back or because
-of an error in another thread, then your ``commit()`` raises an error, so that
-you can repeat the transaction. This is the first one of the ``failures``, by
-default an ``OperationalError``. It is also raised if you have only read data.
-This only works if you have called ``begin()``.
+If your transaction may have been lost because others have rolled it back or
+because of an error in another thread, then your ``commit()`` raises an error.
+This is the first one of the ``failures``, by default an ``OperationalError``.
+It is also raised if you have only read data. This only works if you have called
+``begin()``.
+
+This error does not guarantee that nothing has been stored. For instance, if
+others roll back while one of your statements is being executed, we cannot know
+which one came first. Your statement may then have been stored by a ``commit()``
+of somebody else. As after any other failed ``commit()``, check whether the
+changes have been stored before you repeat the transaction, or make sure that
+repeating it does no harm.
 
 In autocommit mode, a statement that is repeated on a new connection can in rare
 cases be reported as failed although it has been stored, namely if another

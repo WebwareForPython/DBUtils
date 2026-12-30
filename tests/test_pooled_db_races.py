@@ -40,6 +40,8 @@ class Database(mock_row_db.Database):
         """Set the initial state."""
         super().__init__()
         self.failures = set(failures)
+        self.committed = set()  # transactions that have been committed
+        self.unstarted = set()  # rows inserted after losing the transaction
         self.connections = []
         self.started = False
 
@@ -62,6 +64,7 @@ class Connection(mock_row_db.Connection):
         super().__init__(database)
         self.broken = False
         self.ending = 0  # number of running commits and rollbacks
+        self.started = set()  # transactions that have not been rolled back
 
     def fail(self, operation, rows):
         """Fail if this is requested for one of the rows."""
@@ -81,6 +84,14 @@ class Connection(mock_row_db.Connection):
         if self.broken:
             raise OperationalError
 
+    def begin(self, name):
+        """Start a transaction with the given name."""
+        switch()
+        self.check()
+        self.fail('begin', [name])
+        self.started.add(name)
+        switch()
+
     def end(self, operation, method):
         """Commit or roll back the transaction."""
         self.ending += 1
@@ -95,11 +106,22 @@ class Connection(mock_row_db.Connection):
 
     def commit(self):
         """Commit the transaction."""
-        self.end('commit', super().commit)
+        self.end('commit', self.commit_now)
+
+    def commit_now(self):
+        """Commit the transaction without switching threads."""
+        # this ends all of them, as documented, but they are not lost
+        self.database.committed.update(self.started)
+        super().commit()
 
     def rollback(self):
         """Roll back the transaction."""
-        self.end('rollback', super().rollback)
+        self.end('rollback', self.rollback_now)
+
+    def rollback_now(self):
+        """Roll back the transaction without switching threads."""
+        self.started.clear()
+        super().rollback()
 
     def close(self):
         """Close the connection."""
@@ -122,6 +144,9 @@ class Cursor(mock_row_db.Cursor):
         self.con.check()
         if row:
             self.con.fail(operation, [row])
+            database = self.con.database
+            if row not in self.con.started | database.committed:
+                database.unstarted.add(row)
         super().execute(operation, row)
         switch()
 
@@ -183,8 +208,12 @@ class Client:
         """Start a transaction."""
         self.disturbed = self.has_worked = False
         self.rows = []
+        self.database = self.steady_con._creator.__self__
+        self.database.committed.discard(self.name)
+        self.database.unstarted.discard(self.name)
         # others can still get the connection until this has returned
-        self.con.begin()
+        self.has_worked = True  # since the driver has a begin() method
+        self.con.begin(self.name)
         self.in_transaction = True
         if any(other.is_ending for other in self.get_others()):
             self.disturbed = True
@@ -224,13 +253,15 @@ class Client:
         try:
             self.end('commit')
         except OperationalError as error:
-            if 'was lost' in str(error):
+            if 'have been lost' in str(error):
                 assert self.has_worked, "there was nothing to be lost"
             raise
         if in_transaction:  # must be noticed even if disturbed by others
             stored = self.steady_con._creator.__self__.rows
             for row in self.rows:
                 assert row in stored, f"the row of {row} was lost"
+                assert row not in self.database.unstarted, (
+                    f"the transaction of {row} was lost before inserting")
 
     def rollback(self):
         """Roll back and check that the rows have not been stored."""
@@ -255,8 +286,8 @@ class Client:
 def use_transaction(client):
     """Use a transaction as recommended in the documentation."""
     try:
-        client.begin()
         try:
+            client.begin()  # must also be ended if this fails
             client.insert()
             client.commit()
         except mock_row_db.Error:
@@ -406,6 +437,7 @@ USES = [use_transaction, roll_back, forget_to_end, use_no_transaction,
 FAILURES = [
     (), ('insert a',), ('insert a', 'connect'),
     ('break insert a',), ('break insert a', 'connect'),
+    ('break begin a',),
     ('commit a',), ('commit a', 'connect'),
     ('break commit a',), ('break commit a', 'connect'),
     ('rollback a',), ('rollback a', 'connect'),

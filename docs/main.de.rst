@@ -712,12 +712,20 @@ Fehler, weil es zu viele Verbindungen gibt.
 
       db = pool.dedicated_connection()
 
-Wenn Ihre Transaktion verloren gegangen ist, weil andere sie zurückgerollt haben
-oder weil in einem anderen Thread ein Fehler aufgetreten ist, dann meldet Ihr
-``commit()`` einen Fehler, so dass Sie die Transaktion wiederholen können. Dies
-ist der erste der unter ``failures`` angegebenen Fehler, standardmäßig ein
-``OperationalError``. Er wird auch gemeldet, wenn Sie nur Daten gelesen haben.
-Dies funktioniert nur, wenn Sie ``begin()`` aufgerufen haben.
+Wenn Ihre Transaktion verloren gegangen sein kann, weil andere sie zurückgerollt
+haben oder weil in einem anderen Thread ein Fehler aufgetreten ist, dann meldet
+Ihr ``commit()`` einen Fehler. Dies ist der erste der unter ``failures``
+angegebenen Fehler, standardmäßig ein ``OperationalError``. Er wird auch
+gemeldet, wenn Sie nur Daten gelesen haben. Dies funktioniert nur, wenn Sie
+``begin()`` aufgerufen haben.
+
+Dieser Fehler garantiert nicht, dass nichts gespeichert wurde. Wenn zum Beispiel
+andere einen Rollback ausführen, während einer Ihrer Befehle ausgeführt wird,
+können wir nicht wissen, was davon zuerst geschah. Ihr Befehl kann dann durch
+ein ``commit()`` von jemand anderem gespeichert worden sein. Prüfen Sie daher
+wie nach jedem anderen fehlgeschlagenen ``commit()``, ob die Änderungen
+gespeichert wurden, bevor Sie die Transaktion wiederholen, oder stellen Sie
+sicher, dass eine Wiederholung keinen Schaden anrichtet.
 
 Im Autocommit-Modus kann ein Befehl, der auf einer neuen Verbindung wiederholt
 wird, in seltenen Fällen als fehlgeschlagen gemeldet werden, obwohl er

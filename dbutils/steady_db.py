@@ -91,6 +91,7 @@ Licensed under the MIT license.
 
 import sys
 from contextlib import contextmanager, suppress
+from functools import partial
 from threading import RLock, local
 
 from . import __version__
@@ -132,16 +133,28 @@ def _sql_pinger(sql):
     return pinger
 
 
+class _DriverCalls:
+    """The number of running calls of the database driver in a thread."""
+
+    __slots__ = ('number',)
+
+    def __init__(self):
+        self.number = 0
+
+
 class _ThreadState(local):
     """State of the current thread, needed for finalizers."""
 
     def __init__(self):
         self.locks = 0  # number of safe locks held by this thread
-        self.finalizers = []  # must be called when they are released
+        self.calls = _DriverCalls()  # an own object, since this is faster
+        self.finalizers = []  # to be called when both numbers are zero
         self.running = False  # whether the finalizers are just being called
 
     def run_finalizers(self):
-        """Call all postponed finalizers."""
+        """Call all postponed finalizers if this is safe now."""
+        if self.locks or self.calls.number:
+            return
         if self.running:  # the outer call does this, without recursion
             return
         self.running = True
@@ -187,7 +200,7 @@ class SafeLock:
     @staticmethod
     def _released():
         _thread_state.locks -= 1
-        if not _thread_state.locks:
+        if _thread_state.finalizers:
             _thread_state.run_finalizers()
 
     def __enter__(self):
@@ -221,10 +234,48 @@ class SafeLock:
 
 def finalize(function):
     """Call a function in a finalizer as soon as this is safely possible."""
-    if _thread_state.locks:
+    if _thread_state.locks or _thread_state.calls.number:
         _thread_state.finalizers.append(function)
     else:
         function()
+
+
+def call_driver(_function, *args, **kwargs):
+    """Call a function of the database driver.
+
+    The driver can hold locks of its own.  If the garbage collector ran the
+    finalizers of other connections or cursors meanwhile, and these also called
+    the driver, this could cause a deadlock.  Therefore, they are postponed.
+    """
+    calls = _thread_state.calls
+    calls.number += 1
+    try:
+        return _function(*args, **kwargs)
+    finally:
+        calls.number -= 1
+        if _thread_state.finalizers:
+            _thread_state.run_finalizers()
+
+
+def _iterate(iterator):
+    """Iterate over the rows of a cursor of the database driver.
+
+    This does the same as call_driver() for every row, but faster.
+    """
+    state = _thread_state
+    get_next = iterator.__next__
+    while True:
+        calls = state.calls  # the thread can be a different one now
+        calls.number += 1
+        try:
+            row = get_next()
+        except StopIteration:
+            return
+        finally:
+            calls.number -= 1
+            if state.finalizers:
+                state.run_finalizers()
+        yield row
 
 
 def connect(
@@ -401,6 +452,10 @@ class SteadyDBConnection:
 
     def _create(self):
         """Create a new connection using the creator function."""
+        return call_driver(self._create_now)
+
+    def _create_now(self):
+        """Create a new connection while finalizers are postponed."""
         con = self._creator(*self._args, **self._kwargs)
         try:
             try:
@@ -532,7 +587,7 @@ class SteadyDBConnection:
         if replace:
             self._notify_pool()
         with suppress(Exception):
-            (old_con if replace else con).close()
+            call_driver((old_con if replace else con).close)
         return losses
 
     def _is_replaceable(self, old_con):
@@ -559,7 +614,7 @@ class SteadyDBConnection:
             con = self._con
         if not self._closed:
             with suppress(Exception):
-                con.close()
+                call_driver(con.close)
         # begin() can also have been called on a closed connection
         with self._transaction_lock:
             # another thread can have replaced the connection in the meantime
@@ -606,9 +661,9 @@ class SteadyDBConnection:
             if self._pinger is None:
                 try:  # if possible, ping the connection
                     try:  # pass a reconnect=False flag if this is supported
-                        alive = old_con.ping(False)
+                        alive = call_driver(old_con.ping, False)
                     except TypeError:  # the reconnect flag is not supported
-                        alive = old_con.ping()
+                        alive = call_driver(old_con.ping)
                 except (AttributeError, IndexError, TypeError, ValueError):
                     self._ping = 0  # ping() is not available
                     return None  # the connection cannot be checked
@@ -616,7 +671,7 @@ class SteadyDBConnection:
                     alive = False
             else:
                 try:  # check the connection with the given check function
-                    alive = self._pinger(old_con)
+                    alive = call_driver(self._pinger, old_con)
                 except Exception:
                     alive = False
             if alive is None:
@@ -711,18 +766,30 @@ class SteadyDBConnection:
                 self._working.discard(user)
                 self._lost.discard(user)
             con = self._con
+            losses = self._losses
+        started = False  # whether this has been done by the driver
         try:
             try:
                 begin = con.begin
             except AttributeError:
                 pass
             else:
-                begin(*args, **kwargs)
+                call_driver(begin, *args, **kwargs)
+                started = True
         finally:
             with self._transaction_lock:
                 self._changing -= 1
                 self._begun += 1
                 self._transaction = True
+                replaced = self._con is not con
+        if started:
+            if replaced:  # by another thread, after an error
+                raise self._failure(
+                    "The connection has been replaced while the transaction"
+                    " was being started.")
+            if user is not None:
+                # this can now be lost even if nothing else has been executed
+                self._finish_work(user, losses)
 
     def _is_reserved(self):
         """Check whether the connection must not be shared with other threads.
@@ -896,8 +963,8 @@ class SteadyDBConnection:
         with self._transaction_lock:
             if method == 'commit' and user in self._lost:
                 raise self._failure(
-                    "The transaction was lost because of another user"
-                    " of the shared connection.")
+                    "The transaction may have been lost because of another"
+                    " user of the shared connection.")
             begun = self._start_change()
             old_con = self._con
             if method == 'commit':
@@ -908,7 +975,7 @@ class SteadyDBConnection:
         rolled_back = None
         try:
             try:
-                getattr(old_con, method)()
+                call_driver(getattr(old_con, method))
             except self._failures as error:  # cannot end the transaction
                 if method == 'commit':
                     self._commit_failed(old_con)
@@ -990,7 +1057,7 @@ class SteadyDBConnection:
         except AttributeError:
             pass
         else:
-            cancel()
+            call_driver(cancel)
 
     def _abandon_transaction(self, con, begun):
         """End a transaction after an error if reconnecting has failed.
@@ -1007,7 +1074,7 @@ class SteadyDBConnection:
             has_ended = False
             try:
                 try:
-                    con.rollback()
+                    call_driver(con.rollback)
                 except Exception:
                     self._close(con, broken=True)
                 has_ended = True
@@ -1039,10 +1106,10 @@ class SteadyDBConnection:
                 pass
             else:
                 try:  # and try to get a cursor
-                    cursor = con.cursor(*args, **kwargs)
+                    cursor = call_driver(con.cursor, *args, **kwargs)
                 except Exception:
                     with suppress(Exception):
-                        con.close()
+                        call_driver(con.close)
                 else:
                     if self._replace(old_con, con, begun):
                         return cursor, con
@@ -1058,10 +1125,10 @@ class SteadyDBConnection:
 
     def ping(self, *args, **kwargs):
         """Ping connection."""
-        return self._con.ping(*args, **kwargs)
+        return call_driver(self._con.ping, *args, **kwargs)
 
-    def _cursor(self, *args, **kwargs):
-        """Create a "tough" cursor.
+    def _cursor(self, user, args, kwargs):
+        """Create a "tough" cursor for the given user of a shared connection.
 
         This is a hardened version of the method cursor().
 
@@ -1070,6 +1137,7 @@ class SteadyDBConnection:
         # The args and kwargs are not part of the standard,
         # but some database modules seem to use these.
         transaction = self._transaction
+        begun = None
         if transaction:
             begun = self._get_begun()
         else:
@@ -1082,38 +1150,56 @@ class SteadyDBConnection:
                     self._maxusage and self._usage >= self._maxusage)):
                 overused = True
                 raise self._failure
-            cursor = old_con.cursor(*args, **kwargs)  # try to get a cursor
+            # try to get a cursor
+            return call_driver(old_con.cursor, *args, **kwargs), old_con
         except self._failures as error:  # error in getting cursor
             # the connection must always be reset when it is overused,
             # otherwise the application can veto the failover mechanism
             if not overused and not self._fatal_check(error):
                 raise
-            if transaction:
-                self._recover(old_con, begun, args, kwargs)
+            try:
+                return self._cursor_after_error(
+                    error, old_con, begun, args, kwargs)
+            except self._failures:
+                self._set_informed(user)
                 raise
-            try:  # try to reopen the connection
-                con = self._create()
+
+    def _cursor_after_error(self, error, old_con, begun, args, kwargs):
+        """Create a cursor on a new connection after the given error.
+
+        This must be passed the last transaction if there was any.
+        """
+        if begun is not None:
+            self._recover(old_con, begun, args, kwargs)
+            raise error
+        try:  # try to reopen the connection
+            con = self._create()
+        except Exception:  # noqa: S110
+            pass
+        else:
+            try:  # and try one more time to get a cursor
+                cursor = call_driver(con.cursor, *args, **kwargs)
             except Exception:  # noqa: S110
                 pass
             else:
-                try:  # and try one more time to get a cursor
-                    cursor = con.cursor(*args, **kwargs)
-                except Exception:  # noqa: S110
-                    pass
-                else:
-                    if not self._replace(old_con, con):
-                        # use the connection of another thread
-                        con = self._con
-                        cursor = con.cursor(*args, **kwargs)
-                    return cursor, con
-                with suppress(Exception):
-                    con.close()
-            raise error  # re-raise the original error again
-        return cursor, old_con
+                if not self._replace(old_con, con):
+                    # use the connection of another thread
+                    con = self._con
+                    cursor = call_driver(con.cursor, *args, **kwargs)
+                return cursor, con
+            with suppress(Exception):
+                call_driver(con.close)
+        raise error  # re-raise the original error again
 
     def cursor(self, *args, **kwargs):
         """Return a new Cursor Object using the connection."""
         return SteadyDBCursor(self, *args, **kwargs)
+
+    def _shared_cursor(self, user, args, kwargs):
+        """Return a new cursor for the given user of a shared connection."""
+        cursor = SteadyDBCursor.__new__(SteadyDBCursor)
+        cursor._init(self, user, args, kwargs)
+        return cursor
 
     def __del__(self):
         """Delete the steady connection."""
@@ -1125,7 +1211,7 @@ class SteadyDBConnection:
             if not self._pooled:
                 # the lock of the pool must not be acquired in a finalizer
                 self._shareable_again = None
-                self._close()  # make sure the connection is closed
+                finalize(self._close)  # make sure the connection is closed
         except:  # noqa: E722, S110
             pass
 
@@ -1135,11 +1221,15 @@ class SteadyDBCursor:
 
     def __init__(self, con, *args, **kwargs):
         """Create a "tough" DB-API 2 cursor."""
+        self._init(con, None, args, kwargs)
+
+    def _init(self, con, user, args, kwargs):
+        """Create the cursor for the given user of a shared connection."""
         # basic initialization to make finalizer work
         self._cursor = None
         self._cursor_con = None  # the database connection of the cursor
         self._closed = True
-        self._user = None  # the user of a shared connection
+        self._user = user  # the user of a shared connection
         self._losses = 0  # their number before the last statement
         # nesting level of no_failover() contexts
         self._no_failover = 0
@@ -1148,7 +1238,7 @@ class SteadyDBCursor:
         self._args, self._kwargs = args, kwargs
         self._clearsizes()
         try:
-            self._cursor, self._cursor_con = con._cursor(*args, **kwargs)
+            self._cursor, self._cursor_con = con._cursor(user, args, kwargs)
         except AttributeError as error:
             raise TypeError(f"{con!r} is not a SteadyDBConnection.") from error
         self._closed = False
@@ -1165,9 +1255,10 @@ class SteadyDBCursor:
         """Make cursor compatible to the iteration protocol."""
         cursor = self._cursor
         try:  # use iterator provided by original cursor
-            return iter(cursor)
+            iterator = iter(cursor)
         except TypeError:  # create iterator if not provided
-            return iter(cursor.fetchone, None)
+            iterator = iter(cursor.fetchone, None)
+        return _iterate(iterator)
 
     @property
     def dbapi_cursor(self):
@@ -1236,7 +1327,7 @@ class SteadyDBCursor:
         """
         if not self._closed:
             with suppress(Exception):
-                self._cursor.close()
+                call_driver(self._cursor.close)
             self._closed = True
 
     def _set_cursor(self, cursor, con):
@@ -1251,10 +1342,15 @@ class SteadyDBCursor:
         con._ping_check(4)
         if con._broken or self._cursor_con is not con._con:
             # the connection must be or has already been replaced
-            self._set_cursor(*con._cursor(*self._args, **self._kwargs))
+            self._set_cursor(
+                *con._cursor(self._user, self._args, self._kwargs))
 
     def _execute(self, cursor, name, args, kwargs):
         """Call the method with the given name on the given cursor."""
+        return call_driver(self._execute_now, cursor, name, args, kwargs)
+
+    def _execute_now(self, cursor, name, args, kwargs):
+        """Call the method while finalizers are postponed."""
         execute = name.startswith('execute')
         if execute:
             self._setsizes(cursor)
@@ -1273,7 +1369,7 @@ class SteadyDBCursor:
                 if self._cursor_con is not con._con:
                     # it was replaced before the transaction started
                     self._set_cursor(
-                        *con._cursor(*self._args, **self._kwargs))
+                        *con._cursor(self._user, self._args, self._kwargs))
             else:
                 self._check_con()
             old_con = self._cursor_con
@@ -1303,7 +1399,7 @@ class SteadyDBCursor:
                     raise
                 try:
                     cursor2, old_con = con._cursor(
-                        *self._args, **self._kwargs)  # open new cursor
+                        None, self._args, self._kwargs)  # open new cursor
                 except Exception:  # noqa: S110
                     pass
                 else:
@@ -1318,7 +1414,7 @@ class SteadyDBCursor:
                         con._usage += 1
                         return result
                     with suppress(Exception):
-                        cursor2.close()
+                        call_driver(cursor2.close)
                 try:  # try to reopen the connection
                     con2 = con._create()
                 except Exception:  # noqa: S110
@@ -1329,8 +1425,8 @@ class SteadyDBCursor:
                         # already know that it cannot be used afterwards
                         if not con._is_replaceable(old_con):
                             raise error
-                        cursor2 = con2.cursor(
-                            *self._args, **self._kwargs)  # open new cursor
+                        cursor2 = call_driver(  # open new cursor
+                            con2.cursor, *self._args, **self._kwargs)
                     except Exception:  # noqa: S110
                         pass
                     else:
@@ -1364,9 +1460,9 @@ class SteadyDBCursor:
                                 raise error2  # raise the other error
                             return result
                         with suppress(Exception):
-                            cursor2.close()
+                            call_driver(cursor2.close)
                     with suppress(Exception):
-                        con2.close()
+                        call_driver(con2.close)
                 raise error  # re-raise the original error again
             else:
                 con._usage += 1
@@ -1386,13 +1482,17 @@ class SteadyDBCursor:
             if name.startswith(('execute', 'call')):
                 # make execution methods "tough"
                 return self._get_tough_method(name)
-            return getattr(self._cursor, name)
+            attribute = getattr(self._cursor, name)
+            if name.startswith('fetch') or name == 'nextset':
+                return partial(call_driver, attribute)
+            return attribute
         raise InvalidCursorError
 
     def __del__(self):
         """Delete the steady cursor."""
         # builtins (including Exceptions) might not exist anymore
-        try:  # noqa: SIM105
-            self.close()  # make sure the cursor is closed
+        try:
+            if not self._closed:
+                finalize(self.close)  # make sure the cursor is closed
         except:  # noqa: E722, S110
             pass

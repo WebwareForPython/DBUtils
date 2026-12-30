@@ -58,6 +58,7 @@ def check_thread_state():
     """Check that no locks or postponed finalizers are left behind."""
     yield
     state = steady_db._thread_state
-    result = state.locks, state.running, len(state.finalizers)
+    result = (state.locks, state.calls.number,
+              state.running, len(state.finalizers))
     state.__init__()  # do not affect the other tests
-    assert result == (0, False, 0)
+    assert result == (0, 0, False, 0)

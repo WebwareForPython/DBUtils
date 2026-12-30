@@ -160,7 +160,7 @@ from threading import Condition
 from weakref import WeakMethod
 
 from . import __version__
-from .steady_db import SafeLock, connect, finalize
+from .steady_db import SafeLock, _thread_state, connect, finalize
 
 __all__ = [
     'PooledDB', 'PooledDedicatedDBConnection',
@@ -204,16 +204,29 @@ class PoolLock(SafeLock):
         """Create the lock."""
         super().__init__()
         self._abandoned = deque()  # functions that return connections
+        self.condition = Condition(self)  # for waiting until notified
 
     def release(self):
         """Release the lock and return abandoned connections."""
         super().release()
         if self._abandoned:
-            finalize(self._return_abandoned)
+            self._return_soon()
 
     def return_later(self, function):
         """Call a function returning a connection as soon as possible."""
         self._abandoned.append(function)
+        self._return_soon()
+
+    def _return_soon(self):
+        """Return abandoned connections as soon as this is safely possible."""
+        if (_thread_state.calls.number and not _thread_state.locks
+                and self.acquire(blocking=False)):
+            # This thread is running a database operation that can take long,
+            # so let the threads waiting for a connection do it, if any.
+            try:
+                self.condition.notify_all()
+            finally:
+                super().release()
         finalize(self._return_abandoned)
 
     def _return_abandoned(self):
@@ -358,7 +371,7 @@ class PooledDB:
             self._maxconnections = 0
         self._idle_cache = []  # the actual pool of idle connections
         self._pool_lock = PoolLock()
-        self._lock = Condition(self._pool_lock)
+        self._lock = self._pool_lock.condition
         self._connections = 0
         self._waiting = 0  # number of threads waiting for a transaction
         self._finalized = False
@@ -520,7 +533,7 @@ class PooledDB:
         # builtins (including Exceptions) might not exist anymore
         try:
             self._finalized = True
-            self.close()
+            finalize(self.close)
         except:  # noqa: E722, S110
             pass
 
@@ -684,16 +697,7 @@ class PooledSharedDBConnection:
 
     def cursor(self, *args, **kwargs):
         """Return a new Cursor Object using the connection."""
-        con = self._get_con()
-        try:
-            cursor = con.cursor(*args, **kwargs)
-        except con._failures as error:
-            # other errors do not mean that the transaction has been lost
-            if con._fatal_check(error):
-                con._set_informed(id(self))
-            raise
-        cursor._user = id(self)
-        return cursor
+        return self._get_con()._shared_cursor(id(self), args, kwargs)
 
     def commit(self):
         """Commit any pending transaction.

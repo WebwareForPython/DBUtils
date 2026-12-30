@@ -607,11 +607,17 @@ you want to roll back.</p>
 threads can use shared connections at the same time:</p>
 <pre class="literal-block">db = pool.dedicated_connection()</pre>
 </aside>
-<p>If your transaction has been lost because others have rolled it back or because
-of an error in another thread, then your <span class="docutils literal">commit()</span> raises an error, so that
-you can repeat the transaction. This is the first one of the <span class="docutils literal">failures</span>, by
-default an <span class="docutils literal">OperationalError</span>. It is also raised if you have only read data.
-This only works if you have called <span class="docutils literal">begin()</span>.</p>
+<p>If your transaction may have been lost because others have rolled it back or
+because of an error in another thread, then your <span class="docutils literal">commit()</span> raises an error.
+This is the first one of the <span class="docutils literal">failures</span>, by default an <span class="docutils literal">OperationalError</span>.
+It is also raised if you have only read data. This only works if you have called
+<span class="docutils literal">begin()</span>.</p>
+<p>This error does not guarantee that nothing has been stored. For instance, if
+others roll back while one of your statements is being executed, we cannot know
+which one came first. Your statement may then have been stored by a <span class="docutils literal">commit()</span>
+of somebody else. As after any other failed <span class="docutils literal">commit()</span>, check whether the
+changes have been stored before you repeat the transaction, or make sure that
+repeating it does no harm.</p>
 <p>In autocommit mode, a statement that is repeated on a new connection can in rare
 cases be reported as failed although it has been stored, namely if another
 thread calls <span class="docutils literal">begin()</span> on the same shared connection at this moment.</p>

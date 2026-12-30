@@ -23,9 +23,14 @@ Bugfixes:
   returned the connection. Before, it could already be shared again after an
   error in the transaction or when another user had ended it, and a following
   ``rollback()`` could then remove changes of somebody else.
-* When a transaction on a shared connection has been lost because of another
-  user of the same connection, ``commit()`` now raises an error. Before, it
-  could succeed although nothing had been stored.
+* When a transaction on a shared connection may have been lost because of
+  another user of the same connection, ``commit()`` now raises an error. Before,
+  it could succeed although nothing had been stored. In rare cases, the changes
+  can have been stored in spite of this error, so check this before repeating
+  the transaction.
+* If a shared connection is replaced because of an error while another thread is
+  calling ``begin()``, this now raises an error. Before, the transaction could
+  silently continue on the new connection without having been started there.
 * Fixed ``PooledDB`` with shared connections losing a transaction when another
   thread reopened the connection, checked it with a ping or was still handling
   an error at the same time.
@@ -40,8 +45,9 @@ Bugfixes:
 * Fixed ``PooledDB`` giving the same connection to several users when the garbage
   collection returned another connection at the same time, and connections being
   closed by the garbage collection although they had just been returned.
-* Fixed a possible deadlock when the garbage collection returned a connection to
-  a ``PooledDB`` while the database driver was holding a lock.
+* Fixed possible deadlocks when the garbage collection returned or closed a
+  connection while the database driver was holding a lock. This is now postponed
+  until the driver has finished.
 * Cursors that have been created before a connection was replaced now use the
   new connection.
 

@@ -13,6 +13,7 @@ Copyright and credit info:
 import gc
 from queue import Empty, Queue
 from threading import Event, Thread
+from time import sleep
 
 import pytest
 
@@ -2113,6 +2114,115 @@ def test_commit_fails_when_transaction_was_lost(reason):
     assert database.rows == [*rows, 'again']
 
 
+def test_connection_replaced_while_starting_transaction():
+    """Check that a transaction is not started on a replaced connection."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    first.begin()
+    cursor = first.cursor()
+    con = first._con._con
+    names = []
+
+    def begin(name):
+        names.append(name)
+        con.failing = ('select',)
+        with pytest.raises(database.OperationalError):
+            cursor.execute('select')
+
+    con.begin = begin
+    with pytest.raises(database.OperationalError, match="replaced"):
+        second.begin('second')
+    assert names == ['second']
+    assert con.closed
+    assert first._con._con is not con
+    first.rollback()
+    second.rollback()
+    assert not first._con._is_reserved()
+    second.begin()
+    second.cursor().execute('insert', 'again')
+    second.commit()
+    assert database.rows == ['again']
+
+
+@pytest.mark.parametrize("during_begin", [False, True])
+@pytest.mark.parametrize("reason", ["rollback", "error"])
+def test_transaction_lost_before_first_statement(reason, during_begin):
+    """Check that a transaction started by the driver is not lost silently."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    con = first._con._con
+
+    def lose():
+        if reason == 'rollback':
+            first.rollback()
+        else:
+            con.failing = ('select',)
+            database.available = not during_begin
+            with pytest.raises(database.OperationalError):
+                cursor.execute('select')
+            database.available = True
+
+    cursor = first.cursor()
+    if during_begin:
+        first.begin()
+        con.begin = lose
+        second.begin()
+    else:
+        con.begin = lambda: None
+        second.begin()
+        lose()
+    second.cursor().execute('insert', 'second')
+    with pytest.raises(database.OperationalError, match="have been lost"):
+        second.commit()
+    second.rollback()
+
+
+def test_transaction_can_be_stored_although_reported_as_lost():
+    """Check the error if a statement and a rollback overlap.
+
+    We cannot know which one was executed first, so this must be reported,
+    but the error must not claim that nothing has been stored.
+    """
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    first.begin()
+    cursor = first.cursor()
+    execute = cursor._cursor.execute
+
+    def roll_back_and_execute(*args):
+        second.rollback()
+        execute(*args)
+
+    cursor._cursor.execute = roll_back_and_execute
+    cursor.execute('insert', 'first')
+    second.commit()
+    assert database.rows == ['first']
+    with pytest.raises(database.OperationalError, match="may have been lost"):
+        first.commit()
+
+
+@pytest.mark.parametrize("in_transaction", [False, True])
+@pytest.mark.parametrize("shareable", [False, True])
+def test_isfatal_is_asked_once_for_cursor(shareable, in_transaction):
+    """Check that errors when creating a cursor are only checked once."""
+    database = mock_row_db.Database()
+    errors = []
+    pool = PooledDB(database, maxshared=1, isfatal=errors.append)
+    db = pool.connection(shareable)
+    if in_transaction:
+        db.begin()
+    db._con._con.cursor = fail_with(database.OperationalError)
+    with pytest.raises(database.OperationalError):
+        db.cursor()
+    assert len(errors) == 1
+
+
 @pytest.mark.parametrize("fatal", [None, False])
 def test_other_error_does_not_hide_lost_transaction(fatal):
     """Check that only errors about the connection count as information."""
@@ -2657,6 +2767,156 @@ def test_finalizer_does_not_wait_for_pool(shareable, waiting):
     assert len(got) == waiting
     assert pool._connections == 1 + waiting
     other.close()
+
+
+class LockingDatabase(mock_row_db.Database):
+    """A database with a driver that uses one lock for all connections."""
+
+    def __init__(self):
+        """Set the initial state."""
+        super().__init__()
+        self.is_locked = False
+        self.problems = []
+        self.on_call = {}  # functions called while the lock is held
+
+    def lock(self, name, function):
+        """Let a function of the driver hold the lock."""
+        def locked(*args):
+            if self.is_locked:  # would be a deadlock with a real lock
+                self.problems.append(name)
+            self.is_locked = True
+            try:
+                if name in self.on_call:
+                    self.on_call.pop(name)()
+                return function(*args)
+            finally:
+                self.is_locked = False
+
+        return locked
+
+    def connect(self):
+        """Create a connection while holding the lock."""
+        return self.lock('connect', self.connect_now)()
+
+    def connect_now(self):
+        """Create a connection with methods that hold the lock."""
+        database, con = self, super().connect()
+        get_cursor = con.cursor
+        con.begin = con.ping = con.cancel = lambda: None
+
+        class Cursor:
+            def __init__(self):
+                self.cursor = get_cursor()
+                for name in 'execute', 'close':
+                    setattr(self, name, database.lock(
+                        name, getattr(self.cursor, name)))
+                for name in 'fetchone', 'fetchall', 'nextset', 'callproc':
+                    setattr(self, name, database.lock(name, lambda: None))
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                database.lock('next', lambda: None)()
+                raise StopIteration
+
+        con.cursor = Cursor
+        for name in ('begin', 'commit', 'rollback', 'close', 'cursor',
+                     'ping', 'cancel'):
+            setattr(con, name, self.lock(name, getattr(con, name)))
+        return con
+
+
+@pytest.mark.parametrize("shareable", [True, False])
+@pytest.mark.parametrize("name", [
+    'connect', 'begin', 'commit', 'rollback', 'close', 'cursor', 'ping',
+    'cancel', 'execute', 'close cursor', 'fetchone', 'fetchall', 'nextset',
+    'callproc', 'next'])
+def test_finalizers_do_not_call_driver_recursively(name, shareable):
+    """Check that nothing is finalized while the driver can hold a lock."""
+    database = LockingDatabase()
+    pool = PooledDB(database, maxshared=9, maxconnections=9)
+    other_pool = PooledDB(database, mincached=1)
+    con = steady_db.connect(database)
+    cursor = con.cursor()
+    abandoned = [pool.connection(shareable), other_pool,
+                 steady_db.connect(database), con.cursor()]
+    abandoned[0].begin()
+    abandoned[0].cursor().execute('insert', 'abandoned')
+    del other_pool
+    numbers = []
+
+    def collect():
+        abandoned.clear()
+        numbers.append(pool._connections)
+
+    database.on_call[name.split()[0]] = collect
+    if name == 'connect':
+        steady_db.connect(database).close()
+    elif name == 'close cursor':
+        cursor.close()
+    elif name == 'next':
+        assert list(cursor) == []
+    elif name == 'execute':
+        cursor.execute('select')
+    elif hasattr(con, name):
+        getattr(con, name)()
+    else:
+        getattr(cursor, name)()
+    assert not database.problems
+    assert numbers == [1]
+    # everything has been finalized immediately afterwards
+    assert pool._connections == 0
+    assert len(pool._idle_cache) == 1
+    assert not steady_db._thread_state.finalizers
+
+
+@pytest.mark.parametrize("shareable", [True, False])
+@pytest.mark.parametrize("locked", [True, False])
+def test_get_abandoned_connection_during_long_statement(shareable, locked):
+    """Check that nobody waits for a statement of the finalizing thread."""
+    pool = PooledDB(
+        mock_row_db.Database(), maxshared=1, maxconnections=1, blocking=True)
+    abandoned = [pool.connection(shareable)]
+    abandoned[0].begin()
+    con = steady_db.connect(mock_row_db.Database())
+    cursor = con.cursor()
+    got = Event()
+
+    def connect():
+        db = pool.connection(shareable)
+        got.set()
+        db.close()
+
+    waiting = Thread(target=connect, daemon=True)
+    waiting.start()
+    while not pool._lock._waiters:
+        sleep(0.001)
+    results = []
+
+    def execute(_operation):
+        if locked:
+            is_locked, may_continue = Event(), Event()
+
+            def lock_pool():
+                with pool._lock:
+                    is_locked.set()
+                    assert may_continue.wait(5)
+
+            thread = Thread(target=lock_pool, daemon=True)
+            thread.start()
+            assert is_locked.wait(5)
+            abandoned.clear()
+            may_continue.set()
+        else:
+            abandoned.clear()
+        results.append(got.wait(5))
+
+    cursor._cursor.execute = execute
+    cursor.execute('select')
+    assert results == [True]
+    waiting.join(5)
+    assert not waiting.is_alive()
 
 
 @pytest.mark.parametrize("shareable", [True, False])
