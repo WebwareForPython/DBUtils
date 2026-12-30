@@ -18,6 +18,8 @@ Bugfixes:
   other threads could commit changes from a transaction that was still open.
   You should call ``rollback()`` or close the connection after such an error.
   Until then, the connection is not shared and not reopened transparently.
+* Fixed ``PooledDB`` sharing a connection if another thread started a
+  transaction on it while it was checked with a ping.
 * If a pending transaction cannot be rolled back, ``PooledDB`` and
   ``PersistentDB`` now close the connection and open a new one when needed,
   instead of using the same connection again.

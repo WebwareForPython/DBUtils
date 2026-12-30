@@ -35,6 +35,9 @@ class SlowConnection(mock_row_db.Connection):
 
     def begin(self):
         self.check()
+        self.database.work(
+            self.database.OperationalError, self.database.ProgrammingError)
+        self.check()
         self.transaction = object()
 
     def _end(self, method):

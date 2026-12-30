@@ -559,6 +559,16 @@ class SteadyDBConnection:
                 self._begun += 1
                 self._transaction = True
 
+    def _is_in_transaction(self):
+        """Check whether the connection is in a transaction.
+
+        Contrary to only reading the mark, this guarantees that everything done
+        by the current thread before is visible to a thread that changes the
+        mark afterwards, even if Python is running without the GIL.
+        """
+        with self._transaction_lock:
+            return self._transaction
+
     def _start_change(self):
         """Mark the connection while a transaction is started or ended.
 

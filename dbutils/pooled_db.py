@@ -362,8 +362,11 @@ class PooledDB:
                         # and been removed from the shared cache altogether
                         self._wait_for_transaction()
                         continue
-                    del self._shared_cache[0]  # get it
                     con.con._ping_check()  # check the underlying connection
+                    if con.con._transaction:
+                        # another thread has started a transaction meanwhile
+                        continue
+                    del self._shared_cache[0]  # get it
                     con.share()  # increase share of this connection
                     break
                 # put the connection (back) into the shared cache
@@ -463,7 +466,8 @@ class PooledDB:
             # When a transaction ends, it is first marked as ended before
             # looking for waiting threads, so either we notice this here,
             # or this thread is noticed there and will be notified.
-            if all(con.con._transaction for con in self._shared_cache):
+            if all(con.con._is_in_transaction()
+                    for con in self._shared_cache):
                 self._wait_lock()
         finally:
             self._waiting -= 1

@@ -1749,6 +1749,24 @@ def test_failed_commit_on_dedicated_connection(has_begun, reset):
     assert database.rows == ['second']
 
 
+def test_not_shared_when_transaction_begins_during_ping(dbapi):
+    """Check that a transaction started during the ping check is noticed."""
+    dbs = []
+
+    def ping(_con):
+        # simulate that the first thread starts a transaction at this moment
+        if dbs:
+            dbs[0].begin()
+
+    pool = PooledDB(dbapi, maxshared=1, maxconnections=1, ping=ping)
+    dbs.append(pool.connection())
+    with pytest.raises(TooManyConnectionsError):
+        pool.connection()
+    dbs[0].rollback()
+    con = dbs.pop()._con
+    assert pool.connection()._con is con
+
+
 def test_not_shared_while_transaction_is_abandoned():
     """Check that a rollback after a failed statement is also protected."""
     database = mock_row_db.Database()
