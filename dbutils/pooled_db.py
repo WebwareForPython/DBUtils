@@ -539,7 +539,11 @@ class PooledDB:
             self._waiting -= 1
 
     def _wait_lock(self):
-        """Wait until notified or report an error."""
+        """Wait until notified or report an error.
+
+        This can also return immediately after returning abandoned connections,
+        so the caller must always check again whether waiting is necessary.
+        """
         if not self._blocking:
             if self._pool_lock._abandoned:
                 # connections that could not be returned by their finalizers

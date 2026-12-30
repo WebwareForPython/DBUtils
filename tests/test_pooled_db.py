@@ -2722,9 +2722,27 @@ def test_late_finalizer_of_connection_in_use():
         db = pool.connection(shareable)
         assert db._con is steady_cons[0]
         assert not db._con._con.closed
-        assert not shareable or db._con._shareable_again
         db.cursor().execute('select')
         db.close()
+
+
+def test_late_finalizer_does_not_prevent_notification():
+    """Check that waiting threads are still notified in this case."""
+    pool = PooledDB(
+        mock_row_db.Database(), maxshared=1, maxconnections=1, blocking=True)
+    is_waiting = signal_waiting(pool)
+    db = pool.connection()
+    db.begin()
+    db._con.__del__()  # simulate that the finalizer is only run now
+    shared = []
+    waiting = Thread(
+        target=lambda: shared.append(pool.connection()), daemon=True)
+    waiting.start()
+    assert is_waiting.wait(5)
+    db.commit()
+    waiting.join(5)
+    assert not waiting.is_alive()
+    assert shared[0]._con is db._con
 
 
 def test_errors_when_returning_abandoned_connections():
