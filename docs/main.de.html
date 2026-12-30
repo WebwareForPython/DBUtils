@@ -44,15 +44,17 @@
 <ul>
 <li><p><a class="reference internal" href="#steuerung-der-ausfallsicherung" id="toc-entry-16">Steuerung der Ausfallsicherung</a></p></li>
 <li><p><a class="reference internal" href="#prufung-der-verbindungen" id="toc-entry-17">Prüfung der Verbindungen</a></p></li>
-<li><p><a class="reference internal" href="#sitzungseinstellungen-und-transaktionen" id="toc-entry-18">Sitzungseinstellungen und Transaktionen</a></p></li>
+<li><p><a class="reference internal" href="#fehler-in-transaktionen" id="toc-entry-18">Fehler in Transaktionen</a></p></li>
+<li><p><a class="reference internal" href="#transaktionen-auf-gemeinsam-genutzten-verbindungen" id="toc-entry-19">Transaktionen auf gemeinsam genutzten Verbindungen</a></p></li>
+<li><p><a class="reference internal" href="#sitzungseinstellungen-und-transaktionen" id="toc-entry-20">Sitzungseinstellungen und Transaktionen</a></p></li>
 </ul>
 </li>
-<li><p><a class="reference internal" href="#anmerkungen" id="toc-entry-19">Anmerkungen</a></p></li>
-<li><p><a class="reference internal" href="#zukunft" id="toc-entry-20">Zukunft</a></p></li>
-<li><p><a class="reference internal" href="#fehlermeldungen-und-feedback" id="toc-entry-21">Fehlermeldungen und Feedback</a></p></li>
-<li><p><a class="reference internal" href="#links" id="toc-entry-22">Links</a></p></li>
-<li><p><a class="reference internal" href="#autoren" id="toc-entry-23">Autoren</a></p></li>
-<li><p><a class="reference internal" href="#copyright-und-lizenz" id="toc-entry-24">Copyright und Lizenz</a></p></li>
+<li><p><a class="reference internal" href="#anmerkungen" id="toc-entry-21">Anmerkungen</a></p></li>
+<li><p><a class="reference internal" href="#zukunft" id="toc-entry-22">Zukunft</a></p></li>
+<li><p><a class="reference internal" href="#fehlermeldungen-und-feedback" id="toc-entry-23">Fehlermeldungen und Feedback</a></p></li>
+<li><p><a class="reference internal" href="#links" id="toc-entry-24">Links</a></p></li>
+<li><p><a class="reference internal" href="#autoren" id="toc-entry-25">Autoren</a></p></li>
+<li><p><a class="reference internal" href="#copyright-und-lizenz" id="toc-entry-26">Copyright und Lizenz</a></p></li>
 </ul>
 </nav>
 <section id="zusammenfassung">
@@ -338,6 +340,8 @@ endet. Sie können dieses Verhalten ändern, indem Sie den Parameter namens
 das transparente Neueröffnen von Verbindungen bis zum Ende der Transaktion
 ausgesetzt wird, und dass die Verbindung zurückgerollt wird, bevor sie vom
 gleichen Thread erneut benutzt wird.</p>
+<p>Sie sollten Transaktionen auch explizit beenden, insbesondere nach einem
+Fehler, wie weiter unten unter <a class="reference internal" href="#fehler-in-transaktionen">Fehler in Transaktionen</a> beschrieben.</p>
 </aside>
 <p>Das Holen einer Verbindung kann etwas beschleunigt werden, indem man den
 Parameter <span class="docutils literal">threadlocal</span> auf <span class="docutils literal">threading.local</span> setzt; dies könnte aber in
@@ -435,6 +439,17 @@ mitgenutzt wird, fordern Sie wie folgt an:</p>
 <p>Wenn Sie die Datenbankverbindung nicht mehr benötigen, sollten Sie diese sofort
 wieder mit <span class="docutils literal">db.close()</span> an den Pool zurückgeben. Sie können auf die gleiche
 Weise eine neue Verbindung erhalten.</p>
+<p>Verlassen Sie sich hierfür nicht auf die automatische Speicherbereinigung, denn
+es kann einige Zeit dauern, bis diese eine nicht geschlossene Verbindung
+zurückgibt. Bis dahin kann eine offene Transaktion auf dieser Verbindung auch
+andere Befehle in der Datenbank blockieren.</p>
+<aside class="admonition warning">
+<p class="admonition-title">Warnung</p>
+<p>Verwenden Sie keinen Pool, um die Verbindungen eines anderen Pools zu
+erzeugen. Dies bringt keinen Vorteil, und nicht explizit geschlossene
+Verbindungen könnten dann vom äußeren Pool wiederverwendet werden, nachdem
+sie schon an den inneren Pool zurückgegeben wurden.</p>
+</aside>
 <aside class="admonition warning">
 <p class="admonition-title">Warnung</p>
 <p>In einer Multithread-Umgebung benutzen Sie niemals:</p>
@@ -463,6 +478,8 @@ dass die Verbindung nicht mehr mit anderen Threads geteilt wird, dass das
 transparente Neueröffnen von Verbindungen bis zum Ende der Transaktion
 ausgesetzt wird, und dass die Verbindung zurückgerollt wird, bevor sie
 wieder an den Verbindungspool zurückgegeben wird.</p>
+<p>Sie sollten Transaktionen auch explizit beenden, insbesondere nach einem
+Fehler, wie weiter unten unter <a class="reference internal" href="#fehler-in-transaktionen">Fehler in Transaktionen</a> beschrieben.</p>
 </aside>
 </section>
 </section>
@@ -594,6 +611,84 @@ oder <span class="docutils literal">ping=7</span> kombinieren sollten. Bedenken 
 Prüfung ausgeführter SQL-Befehl eine Transaktion auf dem Datenbankserver
 starten kann, wenn die Verbindung nicht im Autocommit-Modus läuft.</p>
 </aside>
+</section>
+<section id="fehler-in-transaktionen">
+<h3>Fehler in Transaktionen</h3>
+<p>Wenn in einer Transaktion, die Sie mit <span class="docutils literal">begin()</span> gestartet haben, ein Fehler
+auftritt, dann wird dieser immer an Ihre Anwendung gemeldet, und der Befehl wird
+nicht wiederholt. Gehört der Fehler zu den <span class="docutils literal">failures</span>, dann kann außerdem die
+Verbindung durch eine neue ersetzt worden sein. In diesem Fall kann die
+Transaktion nicht fortgesetzt werden, und Sie müssen sie von Anfang an
+wiederholen, wenn Sie die Änderungen weiterhin vornehmen wollen.</p>
+<p>Beenden Sie daher die Transaktion nach einem Fehler immer mit <span class="docutils literal">rollback()</span>,
+auch wenn das <span class="docutils literal">commit()</span> selbst fehlgeschlagen ist:</p>
+<pre class="literal-block">db = pool.connection()
+try:
+    db.begin()
+    try:
+        with db.cursor() as cur:
+            cur.execute(...)
+            cur.execute(...)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+finally:
+    db.close()</pre>
+<p>Wenn das <span class="docutils literal">commit()</span> fehlgeschlagen ist, kann das Ergebnis ungewiss sein. Ist
+zum Beispiel die Verbindung während des <span class="docutils literal">commit()</span> abgebrochen, dann kann die
+Datenbank die Änderungen bereits gespeichert haben, und das <span class="docutils literal">rollback()</span> kann
+dies nicht mehr rückgängig machen. Prüfen Sie daher, ob die Änderungen
+gespeichert wurden, bevor Sie eine solche Transaktion wiederholen, oder stellen
+Sie sicher, dass eine Wiederholung keinen Schaden anrichtet.</p>
+<p>Machen Sie nach einem Fehler in einer Transaktion nicht einfach weiter. Die folgenden
+Befehle könnten auf einer neuen Verbindung ausgeführt werden, so dass mit dem
+nächsten <span class="docutils literal">commit()</span> nur der letzte Teil Ihrer Transaktion gespeichert würde.</p>
+<p>Beachten Sie, dass die Verwendung der Verbindung als Kontextmanager keine
+Transaktion startet oder abschließt, wenn Sie die Verbindung von <span class="docutils literal">PooledDB</span>
+erhalten haben. Die Verbindung wird dadurch am Ende nur an den Pool
+zurückgegeben.</p>
+</section>
+<section id="transaktionen-auf-gemeinsam-genutzten-verbindungen">
+<h3>Transaktionen auf gemeinsam genutzten Verbindungen</h3>
+<p>Wenn Sie <span class="docutils literal">begin()</span> auf einer gemeinsam genutzten Verbindung aufrufen
+(<span class="docutils literal">maxshared</span>), teilt <span class="docutils literal">PooledDB</span> diese erst dann wieder mit weiteren
+Benutzern, wenn alle, die darauf eine Transaktion gestartet haben, <span class="docutils literal">commit()</span>
+oder <span class="docutils literal">rollback()</span> aufgerufen oder die Verbindung zurückgegeben haben. Wenn Sie
+dies vergessen, müssen andere Threads eventuell warten oder erhalten einen
+Fehler, weil es zu viele Verbindungen gibt.</p>
+<aside class="admonition warning">
+<p class="admonition-title">Warnung</p>
+<p>Wenn sich andere die Verbindung aber <em>bereits</em> mit Ihnen teilen, während Sie
+<span class="docutils literal">begin()</span> aufrufen, dann teilen sie sich diese auch weiterhin. Was sie tun,
+ist dann Teil derselben Transaktion, und das erste <span class="docutils literal">commit()</span> oder
+<span class="docutils literal">rollback()</span> von einem von ihnen beendet sie für alle. Insbesondere können
+andere dadurch Änderungen festschreiben, die Sie zurückrollen wollen.</p>
+<p>Verwenden Sie daher für Transaktionen immer dedizierte Verbindungen, wenn
+andere Threads gleichzeitig gemeinsam genutzte Verbindungen verwenden
+können:</p>
+<pre class="literal-block">db = pool.dedicated_connection()</pre>
+</aside>
+<p>Wenn Ihre Transaktion verloren gegangen sein kann, weil andere sie zurückgerollt
+haben oder weil in einem anderen Thread ein Fehler aufgetreten ist, dann meldet
+Ihr <span class="docutils literal">commit()</span> einen Fehler. Dies ist der erste der unter <span class="docutils literal">failures</span>
+angegebenen Fehler, standardmäßig ein <span class="docutils literal">OperationalError</span>. Er wird auch
+gemeldet, wenn Sie nur Daten gelesen haben. Dies funktioniert nur, wenn Sie
+<span class="docutils literal">begin()</span> aufgerufen haben.</p>
+<p>Dieser Fehler garantiert nicht, dass nichts gespeichert wurde. Wenn zum Beispiel
+andere einen Rollback ausführen, während einer Ihrer Befehle ausgeführt wird,
+können wir nicht wissen, was davon zuerst geschah. Ihr Befehl kann dann durch
+ein <span class="docutils literal">commit()</span> von jemand anderem gespeichert worden sein. Prüfen Sie daher
+wie nach jedem anderen fehlgeschlagenen <span class="docutils literal">commit()</span>, ob die Änderungen
+gespeichert wurden, bevor Sie die Transaktion wiederholen, oder stellen Sie
+sicher, dass eine Wiederholung keinen Schaden anrichtet.</p>
+<p>Im Autocommit-Modus kann ein Befehl, der auf einer neuen Verbindung wiederholt
+wird, in seltenen Fällen als fehlgeschlagen gemeldet werden, obwohl er
+gespeichert wurde, nämlich dann, wenn ein anderer Thread in diesem Moment
+<span class="docutils literal">begin()</span> auf derselben gemeinsam genutzten Verbindung aufruft.</p>
+<p>Dies wird in DBUtils 3.3 voraussichtlich verbessert, so dass niemand sonst eine
+gemeinsam genutzte Verbindung benutzen kann, nachdem Sie <span class="docutils literal">begin()</span> aufgerufen
+haben.</p>
 </section>
 <section id="sitzungseinstellungen-und-transaktionen">
 <h3>Sitzungseinstellungen und Transaktionen</h3>

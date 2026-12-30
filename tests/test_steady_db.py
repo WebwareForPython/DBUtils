@@ -1678,3 +1678,314 @@ def test_rollback_when_cursor_fails_and_reopening_fails_as_well():
         db.cursor()
     assert rollbacks == [True]
     assert not db._transaction
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+def test_transaction_ends_after_method_has_finished(method):
+    """Check that the transaction is not marked as ended too early."""
+    db = steady_db_connect(dbapi)
+    states = []
+    setattr(db._con, method, lambda: states.append(db._transaction))
+    db.begin()
+    getattr(db, method)()
+    assert states == [True]
+    assert not db._transaction
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+def test_transaction_ends_when_connection_is_replaced(method):
+    """Check that a transaction ends when a new connection can be opened."""
+    db = steady_db_connect(dbapi)
+    con = db._con
+    states = []
+
+    def fail():
+        states.append(db._transaction)
+        raise dbapi.OperationalError
+
+    setattr(con, method, fail)
+    # the old connection must not be shared when it is being replaced
+    con.close = lambda: states.append(db._transaction)
+    db.begin()
+    with pytest.raises(dbapi.OperationalError):
+        getattr(db, method)()
+    assert states == [True, True]
+    assert not db._transaction
+    assert db._con is not con
+    assert db._con.valid
+
+
+@pytest.mark.parametrize("can_rollback", [True, False])
+def test_failed_commit_when_connection_cannot_be_replaced(can_rollback):
+    """Check that the transaction is really ended on the old connection."""
+    db = steady_db_connect(dbapi, database='ok')
+    con = db._con
+
+    def fail():
+        raise dbapi.OperationalError
+
+    con.commit = fail
+    if not can_rollback:
+        con.rollback = fail
+    db._kwargs['database'] = 'error'
+    db.begin()
+    with pytest.raises(dbapi.OperationalError):
+        db.commit()
+    assert not db._transaction
+    assert db._con is con
+    assert con.valid is can_rollback
+    if can_rollback:
+        assert con.session == ['rollback']
+    # recovers transparently when the database is available again
+    db._kwargs['database'] = 'ok'
+    db.cursor().execute('select test')
+    assert db._con.valid
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+@pytest.mark.parametrize("has_begun", [True, False])
+@pytest.mark.parametrize("error", [
+    dbapi.ProgrammingError, KeyboardInterrupt])
+def test_transaction_stays_open_when_method_fails(method, has_begun, error):
+    """Check that a transaction that may be open is not marked as ended."""
+    db = steady_db_connect(dbapi)
+    con = db._con
+
+    def fail():
+        raise error
+
+    setattr(con, method, fail)
+    if has_begun:
+        db.begin()
+    with pytest.raises(error):
+        getattr(db, method)()
+    assert db._transaction
+    assert db._con is con
+    assert con.valid
+    delattr(con, method)
+    # it is possible to try the same again
+    getattr(db, method)()
+    assert not db._transaction
+    assert con.session == [method]
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+@pytest.mark.parametrize("interrupted", ["create", "close"])
+def test_interrupted_failover_when_ending_transaction(method, interrupted):
+    """Check that only a replaced connection is not in a transaction."""
+    db = steady_db_connect(dbapi)
+    con = db._con
+
+    def fail():
+        raise dbapi.OperationalError
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    setattr(con, method, fail)
+    if interrupted == 'create':
+        db._create = interrupt
+    else:
+        con.close = interrupt
+    db.begin()
+    with pytest.raises(KeyboardInterrupt):
+        getattr(db, method)()
+    assert (db._con is con) == (interrupted == 'create')
+    assert db._transaction == (interrupted == 'create')
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_rollback_not_supported(monkeypatch, missing):
+    """Check a database without transactions, as described in PEP 249."""
+    class NotSupportedError(dbapi.DatabaseError):
+        """Error that is raised if something is not supported."""
+
+    class Connection(dbapi.Connection):
+        """Connection without support for transactions."""
+
+        @property
+        def rollback(self):
+            """Get the rollback method."""
+            if missing:
+                raise AttributeError
+            return self._rollback
+
+        def _rollback(self):
+            raise NotSupportedError
+
+    monkeypatch.setattr(
+        dbapi, 'NotSupportedError', NotSupportedError, raising=False)
+    monkeypatch.setattr(dbapi, 'Connection', Connection)
+    db = steady_db_connect(dbapi)
+    db.begin()
+    with pytest.raises(AttributeError if missing else NotSupportedError):
+        db.rollback()
+    assert not db._transaction
+    db._reset(force=True)
+    assert not db._closed
+    assert db._con.valid
+
+
+def test_close_when_reset_is_not_possible():
+    """Check that a connection is closed if it cannot be rolled back."""
+    db = steady_db_connect(dbapi, closeable=False)
+    con = db._con
+
+    def fail():
+        raise dbapi.ProgrammingError
+
+    con.rollback = fail
+    db.begin()
+    db.close()
+    assert not con.valid
+    assert not db._transaction
+    # a new connection is used afterwards
+    db.cursor().execute('select test')
+    assert db._con is not con
+    assert db._con.valid
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+def test_other_transaction_ends_during_begin(method):
+    """Check that a transaction is marked while it is being started."""
+    db = steady_db_connect(dbapi)
+    states = []
+
+    def begin():
+        # simulate that another thread using the same connection ends a
+        # transaction while the new one is being started by the driver
+        states.append(db._transaction)
+        getattr(db, method)()
+        states.append(db._transaction)
+
+    db._con.begin = begin
+    db.begin()
+    assert states == [True, True]
+    assert db._transaction
+    db.rollback()
+    assert not db._transaction
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+def test_transaction_ending_in_two_threads(method):
+    """Check that a transaction has only ended when all threads are done."""
+    db = steady_db_connect(dbapi)
+    states = []
+
+    def end_twice():
+        setattr(db._con, method, lambda: states.append(db._transaction))
+        getattr(db, method)()  # as if called in another thread
+        states.append(db._transaction)
+
+    setattr(db._con, method, end_twice)
+    getattr(db, method)()
+    assert states == [True, True]
+    assert not db._transaction
+
+
+def test_connection_replaced_while_it_is_closed():
+    """Check that a new connection is not marked as closed by mistake."""
+    db = steady_db_connect(dbapi)
+    old_con = db._con
+    new_con = dbapi.connect()
+
+    def close():
+        # simulate that another thread replaces the connection
+        # and starts a new transaction on it at this moment
+        db._store(new_con)
+        db.begin()
+
+    old_con.close = close
+    db._close()
+    assert db._con is new_con
+    assert new_con.valid
+    assert not db._closed
+    assert db._transaction
+
+
+def test_begin_on_closed_connection():
+    """Check that a closed connection does not stay in a transaction."""
+    db = steady_db_connect(dbapi)
+    db.close()
+    db.begin()
+    db._reset()
+    assert not db._transaction
+    db.cursor().execute('select test')
+    assert db._con.valid
+
+
+@pytest.mark.parametrize("name", ["old_con", "begun", "args"])
+def test_cursor_error_in_transaction_with_any_argument(name):
+    """Check that cursor arguments cannot hide the original error."""
+    db = steady_db_connect(dbapi)
+    db.begin()
+
+    def fail(**kwargs):
+        assert kwargs == {name: True}
+        raise dbapi.OperationalError
+
+    db._con.cursor = fail
+    with pytest.raises(dbapi.OperationalError):
+        db.cursor(**{name: True})
+
+
+def test_driver_attributes_and_arguments_are_kept():
+    """Check that everything provided by the driver is passed on."""
+
+    class Iterator:
+        extra = 'extra'
+        rows = (ValueError, 42)
+
+        def __iter__(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.extra = 'exited'
+
+        def __next__(self):
+            if not self.rows:
+                raise StopIteration
+            row, self.rows = self.rows[0], self.rows[1:]
+            if row is ValueError:
+                raise ValueError
+            return row
+
+        def __getattribute__(self, name):
+            if name == '__next__':  # next() does not need this
+                raise AttributeError(name)
+            return super().__getattribute__(name)
+
+    class Cursor(dbapi.Cursor):
+        fetch_size = 100
+        nextset = None
+
+        def __init__(self, con, _function=None, function=None):
+            super().__init__(con)
+            self.arguments = _function, function
+
+        def __iter__(self):
+            return Iterator()
+
+    db = steady_db_connect(dbapi)
+    con = db._con
+    con.cursor = lambda **kwargs: Cursor(con, **kwargs)
+    cursor = db.cursor(_function=1, function=2)
+    assert cursor.arguments == (1, 2)
+    assert cursor.fetch_size == 100
+    assert cursor.nextset is None
+    rows = iter(cursor)
+    assert iter(rows) is rows
+    assert rows.extra == 'extra'
+    assert not hasattr(rows, 'other')
+    # iterating can be continued after an error
+    with pytest.raises(ValueError):  # noqa: PT011
+        next(rows)
+    assert list(rows) == [42]
+    # the iterator can also be a context manager
+    with rows as same_rows:
+        assert same_rows is rows
+        assert rows.extra == 'extra'
+    assert rows.extra == 'exited'

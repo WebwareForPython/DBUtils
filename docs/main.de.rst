@@ -334,6 +334,9 @@ endet. Sie können dieses Verhalten ändern, indem Sie den Parameter namens
     ausgesetzt wird, und dass die Verbindung zurückgerollt wird, bevor sie vom
     gleichen Thread erneut benutzt wird.
 
+    Sie sollten Transaktionen auch explizit beenden, insbesondere nach einem
+    Fehler, wie weiter unten unter `Fehler in Transaktionen`_ beschrieben.
+
 Das Holen einer Verbindung kann etwas beschleunigt werden, indem man den
 Parameter ``threadlocal`` auf ``threading.local`` setzt; dies könnte aber in
 einigen Umgebungen nicht funktionieren (es ist zum Beispiel bekannt, dass
@@ -452,6 +455,17 @@ Wenn Sie die Datenbankverbindung nicht mehr benötigen, sollten Sie diese sofort
 wieder mit ``db.close()`` an den Pool zurückgeben. Sie können auf die gleiche
 Weise eine neue Verbindung erhalten.
 
+Verlassen Sie sich hierfür nicht auf die automatische Speicherbereinigung, denn
+es kann einige Zeit dauern, bis diese eine nicht geschlossene Verbindung
+zurückgibt. Bis dahin kann eine offene Transaktion auf dieser Verbindung auch
+andere Befehle in der Datenbank blockieren.
+
+.. warning::
+    Verwenden Sie keinen Pool, um die Verbindungen eines anderen Pools zu
+    erzeugen. Dies bringt keinen Vorteil, und nicht explizit geschlossene
+    Verbindungen könnten dann vom äußeren Pool wiederverwendet werden, nachdem
+    sie schon an den inneren Pool zurückgegeben wurden.
+
 .. warning::
     In einer Multithread-Umgebung benutzen Sie niemals::
 
@@ -483,6 +497,9 @@ Sie können dies auch durch Verwendung von Kontext-Managern vereinfachen::
     transparente Neueröffnen von Verbindungen bis zum Ende der Transaktion
     ausgesetzt wird, und dass die Verbindung zurückgerollt wird, bevor sie
     wieder an den Verbindungspool zurückgegeben wird.
+
+    Sie sollten Transaktionen auch explizit beenden, insbesondere nach einem
+    Fehler, wie weiter unten unter `Fehler in Transaktionen`_ beschrieben.
 
 
 Besonderheiten bei der Benutzung
@@ -630,6 +647,95 @@ ganzzahligen Wert und dem SQL-Befehl oder der Funktion an::
     oder ``ping=7`` kombinieren sollten. Bedenken Sie außerdem, dass ein zur
     Prüfung ausgeführter SQL-Befehl eine Transaktion auf dem Datenbankserver
     starten kann, wenn die Verbindung nicht im Autocommit-Modus läuft.
+
+
+Fehler in Transaktionen
+-----------------------
+Wenn in einer Transaktion, die Sie mit ``begin()`` gestartet haben, ein Fehler
+auftritt, dann wird dieser immer an Ihre Anwendung gemeldet, und der Befehl wird
+nicht wiederholt. Gehört der Fehler zu den ``failures``, dann kann außerdem die
+Verbindung durch eine neue ersetzt worden sein. In diesem Fall kann die
+Transaktion nicht fortgesetzt werden, und Sie müssen sie von Anfang an
+wiederholen, wenn Sie die Änderungen weiterhin vornehmen wollen.
+
+Beenden Sie daher die Transaktion nach einem Fehler immer mit ``rollback()``,
+auch wenn das ``commit()`` selbst fehlgeschlagen ist::
+
+    db = pool.connection()
+    try:
+        db.begin()
+        try:
+            with db.cursor() as cur:
+                cur.execute(...)
+                cur.execute(...)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    finally:
+        db.close()
+
+Wenn das ``commit()`` fehlgeschlagen ist, kann das Ergebnis ungewiss sein. Ist
+zum Beispiel die Verbindung während des ``commit()`` abgebrochen, dann kann die
+Datenbank die Änderungen bereits gespeichert haben, und das ``rollback()`` kann
+dies nicht mehr rückgängig machen. Prüfen Sie daher, ob die Änderungen
+gespeichert wurden, bevor Sie eine solche Transaktion wiederholen, oder stellen
+Sie sicher, dass eine Wiederholung keinen Schaden anrichtet.
+
+Machen Sie nach einem Fehler in einer Transaktion nicht einfach weiter. Die folgenden
+Befehle könnten auf einer neuen Verbindung ausgeführt werden, so dass mit dem
+nächsten ``commit()`` nur der letzte Teil Ihrer Transaktion gespeichert würde.
+
+Beachten Sie, dass die Verwendung der Verbindung als Kontextmanager keine
+Transaktion startet oder abschließt, wenn Sie die Verbindung von ``PooledDB``
+erhalten haben. Die Verbindung wird dadurch am Ende nur an den Pool
+zurückgegeben.
+
+Transaktionen auf gemeinsam genutzten Verbindungen
+--------------------------------------------------
+Wenn Sie ``begin()`` auf einer gemeinsam genutzten Verbindung aufrufen
+(``maxshared``), teilt ``PooledDB`` diese erst dann wieder mit weiteren
+Benutzern, wenn alle, die darauf eine Transaktion gestartet haben, ``commit()``
+oder ``rollback()`` aufgerufen oder die Verbindung zurückgegeben haben. Wenn Sie
+dies vergessen, müssen andere Threads eventuell warten oder erhalten einen
+Fehler, weil es zu viele Verbindungen gibt.
+
+.. warning::
+    Wenn sich andere die Verbindung aber *bereits* mit Ihnen teilen, während Sie
+    ``begin()`` aufrufen, dann teilen sie sich diese auch weiterhin. Was sie tun,
+    ist dann Teil derselben Transaktion, und das erste ``commit()`` oder
+    ``rollback()`` von einem von ihnen beendet sie für alle. Insbesondere können
+    andere dadurch Änderungen festschreiben, die Sie zurückrollen wollen.
+
+    Verwenden Sie daher für Transaktionen immer dedizierte Verbindungen, wenn
+    andere Threads gleichzeitig gemeinsam genutzte Verbindungen verwenden
+    können::
+
+      db = pool.dedicated_connection()
+
+Wenn Ihre Transaktion verloren gegangen sein kann, weil andere sie zurückgerollt
+haben oder weil in einem anderen Thread ein Fehler aufgetreten ist, dann meldet
+Ihr ``commit()`` einen Fehler. Dies ist der erste der unter ``failures``
+angegebenen Fehler, standardmäßig ein ``OperationalError``. Er wird auch
+gemeldet, wenn Sie nur Daten gelesen haben. Dies funktioniert nur, wenn Sie
+``begin()`` aufgerufen haben.
+
+Dieser Fehler garantiert nicht, dass nichts gespeichert wurde. Wenn zum Beispiel
+andere einen Rollback ausführen, während einer Ihrer Befehle ausgeführt wird,
+können wir nicht wissen, was davon zuerst geschah. Ihr Befehl kann dann durch
+ein ``commit()`` von jemand anderem gespeichert worden sein. Prüfen Sie daher
+wie nach jedem anderen fehlgeschlagenen ``commit()``, ob die Änderungen
+gespeichert wurden, bevor Sie die Transaktion wiederholen, oder stellen Sie
+sicher, dass eine Wiederholung keinen Schaden anrichtet.
+
+Im Autocommit-Modus kann ein Befehl, der auf einer neuen Verbindung wiederholt
+wird, in seltenen Fällen als fehlgeschlagen gemeldet werden, obwohl er
+gespeichert wurde, nämlich dann, wenn ein anderer Thread in diesem Moment
+``begin()`` auf derselben gemeinsam genutzten Verbindung aufruft.
+
+Dies wird in DBUtils 3.3 voraussichtlich verbessert, so dass niemand sonst eine
+gemeinsam genutzte Verbindung benutzen kann, nachdem Sie ``begin()`` aufgerufen
+haben.
 
 
 Sitzungseinstellungen und Transaktionen

@@ -24,6 +24,28 @@ jobs:
       - if: matrix.python == 3.15
         run: TOXENV=ruff,manifest,docs,spell tox
 
+  # Long running tests for race conditions, also with free-threaded Python,
+  # since some problems can practically only be noticed there
+  test-slow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.14', '3.14t']
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Python ${{ matrix.python }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+
+      - run: pip install tox
+
+      - run: tox -e py,slow
+
   # Python versions that are not provided by newer Ubuntu versions
   # and partly not supported by the current build tools any more
   test-legacy:

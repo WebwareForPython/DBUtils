@@ -1,6 +1,62 @@
 Changelog for DBUtils
 +++++++++++++++++++++
 
+3.2.2
+=====
+
+DBUtils 3.2.2 has not been released yet.
+
+Bugfixes:
+
+* Fixed ``PooledDB`` sharing a connection with other threads while a
+  transaction on it was still being committed or rolled back. Changes made by
+  another thread could then be lost or committed by mistake. This affects only
+  pools with shared connections (``maxshared``). Thanks to William L (@liywjl)
+  for reporting this problem (#59).
+* When a ``commit()`` or ``rollback()`` fails and the connection has not been
+  replaced, it is not treated as if the transaction had ended any more. Before,
+  other threads could commit changes from a transaction that was still open.
+  You should call ``rollback()`` or close the connection after such an error.
+  Until then, the connection is not shared and not reopened transparently.
+* ``PooledDB`` now shares a connection with further users only when everybody
+  who has started a transaction on it with ``begin()`` has also ended it or
+  returned the connection. Before, it could already be shared again after an
+  error in the transaction or when another user had ended it, and a following
+  ``rollback()`` could then remove changes of somebody else.
+* When a transaction on a shared connection may have been lost because of
+  another user of the same connection, ``commit()`` now raises an error. Before,
+  it could succeed although nothing had been stored. In rare cases, the changes
+  can have been stored in spite of this error, so check this before repeating
+  the transaction.
+* If a shared connection is replaced because of an error while another thread is
+  calling ``begin()``, this now raises an error. Before, the transaction could
+  silently continue on the new connection without having been started there.
+* Fixed ``PooledDB`` with shared connections losing a transaction when another
+  thread reopened the connection, checked it with a ping or was still handling
+  an error at the same time.
+* If a pending transaction cannot be rolled back, ``PooledDB`` and
+  ``PersistentDB`` now close the connection and open a new one when needed,
+  instead of using the same connection again. Connections that have been closed
+  with ``PooledDB.close()`` while in use are not used again either.
+* Threads waiting for a connection of a ``PooledDB`` are now always woken up
+  when they can get one. Before, this could be missed when another thread ended a
+  transaction but kept the connection, or when other threads were waiting for
+  another kind of connection.
+* Fixed ``PooledDB`` giving the same connection to several users when the garbage
+  collection returned another connection at the same time, and connections being
+  closed by the garbage collection although they had just been returned.
+* Fixed possible deadlocks when the garbage collection returned or closed a
+  connection while the database driver was holding a lock. This is now postponed
+  until the driver has finished.
+* Cursors that have been created before a connection was replaced now use the
+  new connection.
+
+Documentation:
+
+* Added sections explaining how to handle errors in transactions and how to use
+  transactions on shared connections. You should use dedicated connections for
+  transactions if other threads can use shared connections at the same time.
+
 3.2.1
 =====
 

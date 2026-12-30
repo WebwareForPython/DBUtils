@@ -44,15 +44,17 @@
 <ul>
 <li><p><a class="reference internal" href="#controlling-the-failover-mechanism" id="toc-entry-16">Controlling the failover mechanism</a></p></li>
 <li><p><a class="reference internal" href="#checking-connections" id="toc-entry-17">Checking connections</a></p></li>
-<li><p><a class="reference internal" href="#session-settings-and-transactions" id="toc-entry-18">Session settings and transactions</a></p></li>
+<li><p><a class="reference internal" href="#errors-in-transactions" id="toc-entry-18">Errors in transactions</a></p></li>
+<li><p><a class="reference internal" href="#transactions-on-shared-connections" id="toc-entry-19">Transactions on shared connections</a></p></li>
+<li><p><a class="reference internal" href="#session-settings-and-transactions" id="toc-entry-20">Session settings and transactions</a></p></li>
 </ul>
 </li>
-<li><p><a class="reference internal" href="#notes" id="toc-entry-19">Notes</a></p></li>
-<li><p><a class="reference internal" href="#future" id="toc-entry-20">Future</a></p></li>
-<li><p><a class="reference internal" href="#bug-reports-and-feedback" id="toc-entry-21">Bug reports and feedback</a></p></li>
-<li><p><a class="reference internal" href="#links" id="toc-entry-22">Links</a></p></li>
-<li><p><a class="reference internal" href="#credits" id="toc-entry-23">Credits</a></p></li>
-<li><p><a class="reference internal" href="#copyright-and-license" id="toc-entry-24">Copyright and License</a></p></li>
+<li><p><a class="reference internal" href="#notes" id="toc-entry-21">Notes</a></p></li>
+<li><p><a class="reference internal" href="#future" id="toc-entry-22">Future</a></p></li>
+<li><p><a class="reference internal" href="#bug-reports-and-feedback" id="toc-entry-23">Bug reports and feedback</a></p></li>
+<li><p><a class="reference internal" href="#links" id="toc-entry-24">Links</a></p></li>
+<li><p><a class="reference internal" href="#credits" id="toc-entry-25">Credits</a></p></li>
+<li><p><a class="reference internal" href="#copyright-and-license" id="toc-entry-26">Copyright and License</a></p></li>
 </ul>
 </nav>
 <section id="synopsis">
@@ -312,6 +314,8 @@ You can change this behavior by setting the <span class="docutils literal">close
 <span class="docutils literal">begin()</span> method. This ensures that the transparent reopening will be
 suspended until the end of the transaction, and that the connection
 will be rolled back before being reused by the same thread.</p>
+<p>You should also explicitly end transactions, particularly after an error,
+as explained under <a class="reference internal" href="#errors-in-transactions">Errors in transactions</a> below.</p>
 </aside>
 <p>By setting the <span class="docutils literal">threadlocal</span> parameter to <span class="docutils literal">threading.local</span>, getting
 connections may become a bit faster, but this may not work in all
@@ -394,6 +398,15 @@ this. If you want to have a dedicated connection, use:</p>
 <pre class="literal-block">db = pool.dedicated_connection()</pre>
 <p>If you don't need it anymore, you should immediately return it to the
 pool with <span class="docutils literal">db.close()</span>. You can get another connection in the same way.</p>
+<p>Do not rely on the garbage collection for this, since it can take some time
+until it returns a connection that has not been closed. Until then, an open
+transaction on this connection can also block other statements in the database.</p>
+<aside class="admonition warning">
+<p class="admonition-title">Warning</p>
+<p>Do not use a pool to create the connections of another pool. This has no
+advantage, and connections that have not been closed explicitly could then
+be reused by the outer pool after they were returned to the inner pool.</p>
+</aside>
 <aside class="admonition warning">
 <p class="admonition-title">Warning</p>
 <p>In a threaded environment, never do the following:</p>
@@ -420,6 +433,8 @@ db.close()  # or del db</pre>
 with other threads, that the transparent reopening will be suspended
 until the end of the transaction, and that the connection will be rolled
 back before being given back to the connection pool.</p>
+<p>You should also explicitly end transactions, particularly after an error,
+as explained under <a class="reference internal" href="#errors-in-transactions">Errors in transactions</a> below.</p>
 </aside>
 </section>
 </section>
@@ -540,6 +555,75 @@ you really need it. Also keep in mind that an SQL statement executed for
 checking a connection can start a transaction on the database server
 when the connection does not run in autocommit mode.</p>
 </aside>
+</section>
+<section id="errors-in-transactions">
+<h3>Errors in transactions</h3>
+<p>When an error occurs in a transaction that you have started with <span class="docutils literal">begin()</span>,
+it is always raised to your application, and the statement is not repeated.
+If the error belongs to the <span class="docutils literal">failures</span>, the connection may also have been
+replaced with a new one. In this case, the transaction cannot be continued,
+and you must repeat it from the start if you still want to make the changes.</p>
+<p>Therefore, always end the transaction with <span class="docutils literal">rollback()</span> after an error, also
+when the <span class="docutils literal">commit()</span> itself has failed:</p>
+<pre class="literal-block">db = pool.connection()
+try:
+    db.begin()
+    try:
+        with db.cursor() as cur:
+            cur.execute(...)
+            cur.execute(...)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+finally:
+    db.close()</pre>
+<p>If the <span class="docutils literal">commit()</span> has failed, the result can be uncertain. For instance, if
+the connection has been lost during the <span class="docutils literal">commit()</span>, the database may already
+have stored the changes, and the <span class="docutils literal">rollback()</span> cannot undo this any more.
+Before you repeat such a transaction, check whether the changes have been
+stored, or make sure that repeating it does no harm.</p>
+<p>Do not just continue after an error in a transaction. The following statements
+could be executed on a new connection, so that only the last part of your
+transaction would be stored by the next <span class="docutils literal">commit()</span>.</p>
+<p>Note that using the connection as a context manager does not start or commit
+a transaction when you get the connection from <span class="docutils literal">PooledDB</span>. It only returns
+the connection to the pool at the end.</p>
+</section>
+<section id="transactions-on-shared-connections">
+<h3>Transactions on shared connections</h3>
+<p>When you call <span class="docutils literal">begin()</span> on a shared connection (<span class="docutils literal">maxshared</span>), <span class="docutils literal">PooledDB</span>
+does not share it with further users until everybody who has started a
+transaction on it has called <span class="docutils literal">commit()</span> or <span class="docutils literal">rollback()</span> or has returned the
+connection. If you forget this, other threads may have to wait or get an error
+because there are too many connections.</p>
+<aside class="admonition warning">
+<p class="admonition-title">Warning</p>
+<p>However, if others are <em>already</em> sharing the connection when you call
+<span class="docutils literal">begin()</span>, they continue to share it. What they do is then part of the
+same transaction, and the first <span class="docutils literal">commit()</span> or <span class="docutils literal">rollback()</span> of any of
+them ends it for everybody. Particularly, others can commit changes that
+you want to roll back.</p>
+<p>Therefore, always use dedicated connections for transactions if other
+threads can use shared connections at the same time:</p>
+<pre class="literal-block">db = pool.dedicated_connection()</pre>
+</aside>
+<p>If your transaction may have been lost because others have rolled it back or
+because of an error in another thread, then your <span class="docutils literal">commit()</span> raises an error.
+This is the first one of the <span class="docutils literal">failures</span>, by default an <span class="docutils literal">OperationalError</span>.
+It is also raised if you have only read data. This only works if you have called
+<span class="docutils literal">begin()</span>.</p>
+<p>This error does not guarantee that nothing has been stored. For instance, if
+others roll back while one of your statements is being executed, we cannot know
+which one came first. Your statement may then have been stored by a <span class="docutils literal">commit()</span>
+of somebody else. As after any other failed <span class="docutils literal">commit()</span>, check whether the
+changes have been stored before you repeat the transaction, or make sure that
+repeating it does no harm.</p>
+<p>In autocommit mode, a statement that is repeated on a new connection can in rare
+cases be reported as failed although it has been stored, namely if another
+thread calls <span class="docutils literal">begin()</span> on the same shared connection at this moment.</p>
+<p>This will probably be improved in DBUtils 3.3, so that nobody else can use a
+shared connection any more after you have called <span class="docutils literal">begin()</span>.</p>
 </section>
 <section id="session-settings-and-transactions">
 <h3>Session settings and transactions</h3>
