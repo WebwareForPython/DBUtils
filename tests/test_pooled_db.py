@@ -1041,7 +1041,7 @@ def test_maxconnections_blocking(dbapi, threadsafety):
         db.close()
 
     # the thread cannot get a connection and blocks instead of failing
-    thread = Thread(target=connection)
+    thread = Thread(target=connection, daemon=True)
     thread.start()
     thread.join(0.1)
     assert thread.is_alive()
@@ -1192,7 +1192,7 @@ def test_three_threads_two_connections(dbapi, threadsafety):
         queue.put(pool.connection(), timeout=1)
 
     for _i in range(3):
-        Thread(target=connection).start()
+        Thread(target=connection, daemon=True).start()
     db1 = queue.get(timeout=1)
     db2 = queue.get(timeout=1)
     assert db1 != db2
@@ -1213,7 +1213,7 @@ def test_three_threads_two_connections(dbapi, threadsafety):
     db1_con = db1._con
     db2_con = db2._con
     assert db1_con != db2_con
-    Thread(target=connection).start()
+    Thread(target=connection, daemon=True).start()
     with pytest.raises(Empty):
         queue.get(timeout=0.1)
     del db1
@@ -1385,7 +1385,7 @@ def test_shared_in_transaction_blocking(dbapi):
     def connection():
         shared.append(pool.connection())
 
-    thread = Thread(target=connection)
+    thread = Thread(target=connection, daemon=True)
     thread.start()
     thread.join(0.1)
     # the thread cannot share that connection and blocks instead of failing
@@ -1476,7 +1476,7 @@ def test_shared_when_closed_after_transaction_while_still_shared(dbapi):
     waiting.start()
     assert is_waiting.wait(5)
     # end the transaction in the same way as when a statement has failed
-    con._abandon_transaction()
+    con._abandon_transaction(con._con)
     db1.close()
     waiting.join(5)
     assert not waiting.is_alive()
@@ -1918,17 +1918,18 @@ def test_other_error_after_reconnecting_too_late():
     con.failing = ('select',)
     set_input_sizes = []
 
-    def begin():
+    def set_sizes(_cursor):
+        # simulate that the first thread starts a transaction while the
+        # statement fails with another error on the new connection
+        set_input_sizes.append(True)
         first.begin()
         first.cursor().execute('insert', 'first')
-        # let the statement fail with another error on the new connection
-        cursor._setsizes = set_sizes
-
-    def set_sizes(_cursor):
-        set_input_sizes.append(True)
         raise database.ProgrammingError
 
-    database.on_connect = begin
+    def connect():
+        cursor._setsizes = set_sizes
+
+    database.on_connect = connect
     with pytest.raises(database.OperationalError):
         cursor.execute('select')
     assert set_input_sizes
@@ -1958,6 +1959,132 @@ def test_do_not_roll_back_connection_of_another_thread():
     assert first._con._transaction
     first.commit()
     assert database.rows == ['first']
+
+
+def test_do_not_end_transaction_after_late_replacement():
+    """Check that another thread can replace the connection at any time."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1, blocking=False)
+    first = pool.connection()
+    second = pool.connection()
+    steady_con = second._con
+    con = steady_con._con
+    con.commit = con.rollback = fail_with(database.OperationalError)
+    start_change = steady_con._start_change
+
+    def replace_and_start_change(*args):
+        # simulate that the first thread could reconnect at this moment
+        steady_con._start_change = start_change
+        with pytest.raises(database.OperationalError):
+            first.rollback()
+        first.begin()
+        first.cursor().execute('insert', 'first')
+        return start_change(*args)
+
+    def fail_to_connect():
+        # the next change will be made when abandoning the transaction
+        steady_con._start_change = replace_and_start_change
+        raise database.OperationalError
+
+    database.on_connect = fail_to_connect
+    with pytest.raises(database.OperationalError):
+        second.commit()
+    assert steady_con._con is not con
+    assert steady_con._transaction
+    with pytest.raises(TooManyConnectionsError):
+        pool.connection()
+    assert database.rows == []
+    first.commit()
+    assert database.rows == ['first']
+
+
+def test_do_not_repeat_statement_when_connection_is_in_use(monkeypatch):
+    """Check that nothing is stored if the statement is reported as failed."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    cursor = second.cursor()
+    first._con._con.failing = ('insert',)
+    execute = mock_row_db.Cursor.execute
+
+    def execute_with_autocommit(self, *args):
+        execute(self, *args)
+        self.con.commit()
+
+    monkeypatch.setattr(
+        mock_row_db.Cursor, 'execute', execute_with_autocommit)
+    database.on_connect = first.begin
+    with pytest.raises(database.OperationalError):
+        cursor.execute('insert', 'second')
+    assert database.on_connect is None
+    assert database.rows == []
+    assert first._con._transaction
+
+
+def test_do_not_replace_new_connection_after_error_in_transaction():
+    """Check that an error in a transaction affects only its connection."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    con = second._con._con
+    second.begin()
+    cursor = second.cursor()
+    con.failing = ('select',)
+
+    def replace_and_begin():
+        # simulate that the first thread could reconnect at this moment
+        first._con._replace(con, database.connect(), in_transaction=True)
+        first.begin()
+        first.cursor().execute('insert', 'first')
+
+    database.on_connect = replace_and_begin
+    with pytest.raises(database.OperationalError):
+        cursor.execute('select')
+    first.commit()
+    assert database.rows == ['first']
+
+
+def test_old_cursor_in_new_transaction():
+    """Check that a cursor from before can be used inside a transaction."""
+    database = mock_row_db.Database()
+    db = PooledDB(database, maxusage=1, ping=0).connection()
+    old_cursor = db.cursor()
+    old_cursor.execute('select')
+    con = db._con._con
+    db.cursor()  # replaces the overused connection
+    assert db._con._con is not con
+    db.begin()
+    old_cursor.execute('insert', 'row')
+    db.commit()
+    assert database.rows == ['row']
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+def test_end_of_transaction_wakes_up_all_threads(dbapi, method):
+    """Check that a thread is woken up that can use the connection."""
+    pool = PooledDB(dbapi, maxshared=1, maxconnections=1, blocking=True)
+    is_waiting = signal_waiting(pool)
+    db = pool.connection()
+    db.begin()
+    got_shared = []
+    threads = []
+    # only the second thread can make use of the end of the transaction
+    for shareable in (False, True):
+        is_waiting.clear()
+        thread = Thread(
+            target=lambda shareable=shareable: got_shared.append(
+                pool.connection(shareable)) if shareable
+            else pool.connection(shareable), daemon=True)
+        thread.start()
+        assert is_waiting.wait(5)
+        threads.append(thread)
+    getattr(db, method)()
+    threads[1].join(5)
+    assert not threads[1].is_alive()
+    assert got_shared[0]._con is db._con
+    assert threads[0].is_alive()
 
 
 @pytest.mark.parametrize("maxshared", [0, 1])
@@ -2014,7 +2141,7 @@ def test_shared_in_transaction_becoming_idle(dbapi):
         except Exception as error:
             errors.append(error)
 
-    thread = Thread(target=connection)
+    thread = Thread(target=connection, daemon=True)
     thread.start()
     thread.join(0.1)
     # the thread cannot share that connection and blocks instead of failing

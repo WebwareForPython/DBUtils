@@ -422,6 +422,15 @@ class SteadyDBConnection:
             (old_con if replace else con).close()
         return replace
 
+    def _is_replaceable(self, old_con):
+        """Check whether the old database connection can still be replaced.
+
+        This is not possible any more if another thread has already replaced
+        it or has started a transaction on it.
+        """
+        with self._transaction_lock:
+            return self._con is old_con and not self._transaction
+
     def _close(self, con=None, broken=False):
         """Close the tough connection.
 
@@ -588,12 +597,16 @@ class SteadyDBConnection:
         with self._transaction_lock:
             return self._transaction
 
-    def _start_change(self):
+    def _start_change(self, con=None):
         """Mark the connection while a transaction is started or ended.
 
-        Returns the last transaction that has been started until now.
+        Returns the last transaction that has been started until now.  If a
+        database connection is given, but another thread has already replaced
+        it, then nothing is changed and None is returned.
         """
         with self._transaction_lock:
+            if con is not None and self._con is not con:
+                return None
             self._changing += 1
             self._transaction = True
             return self._begun
@@ -689,7 +702,7 @@ class SteadyDBConnection:
         else:
             cancel()
 
-    def _abandon_transaction(self, con=None):
+    def _abandon_transaction(self, con):
         """End a transaction after an error if reconnecting has failed.
 
         The old connection stays in use in this case.  If it is still alive,
@@ -697,11 +710,9 @@ class SteadyDBConnection:
         If this is not possible either, then the connection is closed.
         Nothing needs to be done if another thread has already replaced it.
         """
-        if con is None:
-            con = self._con
-        elif self._con is not con:
+        begun = self._start_change(con)
+        if begun is None:
             return
-        begun = self._start_change()
         has_ended = False
         try:
             try:
@@ -917,6 +928,9 @@ class SteadyDBCursor:
             transaction = con._transaction
             if not transaction:
                 self._check_con()
+            elif self._cursor_con is not con._con:
+                # the connection was replaced before the transaction started
+                self._set_cursor(*con._cursor(*self._args, **self._kwargs))
             old_con = self._cursor_con
             overused = False
             try:
@@ -957,6 +971,11 @@ class SteadyDBCursor:
                     pass
                 else:
                     try:
+                        # do not execute anything on the new connection if we
+                        # already know that it cannot be used afterwards
+                        if not transaction and not con._is_replaceable(
+                                old_con):
+                            raise error
                         cursor2 = con2.cursor(
                             *self._args, **self._kwargs)  # open new cursor
                     except Exception:  # noqa: S110
@@ -982,8 +1001,11 @@ class SteadyDBCursor:
                             use2 = True
                         if use2:
                             if not con._replace(old_con, con2):
-                                # the new connection cannot be used, so that
-                                # the statement has not taken effect
+                                # another thread has just replaced the old
+                                # connection or started a transaction on it,
+                                # so the new one had to be closed, and the
+                                # statement has only taken effect if the
+                                # database is in autocommit mode
                                 raise error
                             self._set_cursor(cursor2, con2)
                             con._usage += 1
