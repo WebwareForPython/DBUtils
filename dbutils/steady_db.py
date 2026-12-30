@@ -666,10 +666,10 @@ class SteadyDBConnection:
             self._set_unresolved(False)
             return
         begun = self._start_change()
-        self._set_unresolved(False)
         has_ended = False
         old_con = self._con
         try:
+            self._set_unresolved(False)
             try:
                 getattr(old_con, method)()
             except self._failures as error:  # cannot end the transaction

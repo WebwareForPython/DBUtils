@@ -18,11 +18,12 @@ Bugfixes:
   other threads could commit changes from a transaction that was still open.
   You should call ``rollback()`` or close the connection after such an error.
   Until then, the connection is not shared and not reopened transparently.
-* After a statement or a ``commit()`` has failed in a transaction, ``PooledDB``
-  does not share the connection with further threads until you call
-  ``rollback()`` or ``commit()`` or close the connection, even if it has been
-  replaced. Before, a ``rollback()`` called after such an error could remove
-  changes that another thread had made on the same connection in the meantime.
+* After an error in a transaction, including a failed ``commit()``, ``PooledDB``
+  does not share the connection with further threads until ``rollback()`` or
+  ``commit()`` is called or all threads using the connection have returned it,
+  even if it has been replaced. Before, a ``rollback()`` called after such an
+  error could remove changes that another thread had made on the same connection
+  in the meantime.
 * Fixed ``PooledDB`` sharing a connection if another thread started a
   transaction on it while it was checked with a ping.
 * Fixed ``PooledDB`` with shared connections losing a transaction when another

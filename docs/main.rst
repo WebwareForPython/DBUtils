@@ -589,8 +589,8 @@ Errors in transactions
 When an error occurs in a transaction that you have started with ``begin()``,
 it is always raised to your application, and the statement is not repeated.
 If the error belongs to the ``failures``, the connection may also have been
-replaced with a new one. In this case, everything that has been done in the
-transaction is lost, and you must repeat it from the start.
+replaced with a new one. In this case, the transaction cannot be continued,
+and you must repeat it from the start if you still want to make the changes.
 
 Therefore, always end the transaction with ``rollback()`` after an error, also
 when the ``commit()`` itself has failed::
@@ -609,7 +609,13 @@ when the ``commit()`` itself has failed::
     finally:
         db.close()
 
-Do not just continue after such an error. The following statements could be
+If the ``commit()`` has failed, the result can be uncertain. For instance, if
+the connection has been lost during the ``commit()``, the database may already
+have stored the changes, and the ``rollback()`` cannot undo this any more.
+Before you repeat such a transaction, check whether the changes have been
+stored, or make sure that repeating it does no harm.
+
+Do not just continue after an error in a transaction. The following statements could be
 executed on a new connection, so that only the last part of your transaction
 would be stored by the next ``commit()``.
 

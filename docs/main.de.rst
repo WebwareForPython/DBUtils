@@ -643,9 +643,9 @@ Fehler in Transaktionen
 Wenn in einer Transaktion, die Sie mit ``begin()`` gestartet haben, ein Fehler
 auftritt, dann wird dieser immer an Ihre Anwendung gemeldet, und der Befehl wird
 nicht wiederholt. Gehört der Fehler zu den ``failures``, dann kann außerdem die
-Verbindung durch eine neue ersetzt worden sein. In diesem Fall ist alles
-verloren, was in der Transaktion gemacht wurde, und Sie müssen sie von Anfang
-an wiederholen.
+Verbindung durch eine neue ersetzt worden sein. In diesem Fall kann die
+Transaktion nicht fortgesetzt werden, und Sie müssen sie von Anfang an
+wiederholen, wenn Sie die Änderungen weiterhin vornehmen wollen.
 
 Beenden Sie daher die Transaktion nach einem Fehler immer mit ``rollback()``,
 auch wenn das ``commit()`` selbst fehlgeschlagen ist::
@@ -664,7 +664,14 @@ auch wenn das ``commit()`` selbst fehlgeschlagen ist::
     finally:
         db.close()
 
-Machen Sie nach einem solchen Fehler nicht einfach weiter. Die folgenden
+Wenn das ``commit()`` fehlgeschlagen ist, kann das Ergebnis ungewiss sein. Ist
+zum Beispiel die Verbindung während des ``commit()`` abgebrochen, dann kann die
+Datenbank die Änderungen bereits gespeichert haben, und das ``rollback()`` kann
+dies nicht mehr rückgängig machen. Prüfen Sie daher, ob die Änderungen
+gespeichert wurden, bevor Sie eine solche Transaktion wiederholen, oder stellen
+Sie sicher, dass eine Wiederholung keinen Schaden anrichtet.
+
+Machen Sie nach einem Fehler in einer Transaktion nicht einfach weiter. Die folgenden
 Befehle könnten auf einer neuen Verbindung ausgeführt werden, so dass mit dem
 nächsten ``commit()`` nur der letzte Teil Ihrer Transaktion gespeichert würde.
 

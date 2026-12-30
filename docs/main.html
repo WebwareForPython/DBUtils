@@ -551,8 +551,8 @@ when the connection does not run in autocommit mode.</p>
 <p>When an error occurs in a transaction that you have started with <span class="docutils literal">begin()</span>,
 it is always raised to your application, and the statement is not repeated.
 If the error belongs to the <span class="docutils literal">failures</span>, the connection may also have been
-replaced with a new one. In this case, everything that has been done in the
-transaction is lost, and you must repeat it from the start.</p>
+replaced with a new one. In this case, the transaction cannot be continued,
+and you must repeat it from the start if you still want to make the changes.</p>
 <p>Therefore, always end the transaction with <span class="docutils literal">rollback()</span> after an error, also
 when the <span class="docutils literal">commit()</span> itself has failed:</p>
 <pre class="literal-block">db = pool.connection()
@@ -568,7 +568,12 @@ try:
         raise
 finally:
     db.close()</pre>
-<p>Do not just continue after such an error. The following statements could be
+<p>If the <span class="docutils literal">commit()</span> has failed, the result can be uncertain. For instance, if
+the connection has been lost during the <span class="docutils literal">commit()</span>, the database may already
+have stored the changes, and the <span class="docutils literal">rollback()</span> cannot undo this any more.
+Before you repeat such a transaction, check whether the changes have been
+stored, or make sure that repeating it does no harm.</p>
+<p>Do not just continue after an error in a transaction. The following statements could be
 executed on a new connection, so that only the last part of your transaction
 would be stored by the next <span class="docutils literal">commit()</span>.</p>
 <p>Note that using the connection as a context manager does not start or commit

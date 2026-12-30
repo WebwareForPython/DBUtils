@@ -2093,6 +2093,83 @@ def test_error_during_rollback_of_another_thread():
     pool.connection()
 
 
+def test_wake_up_when_failed_transaction_ends_after_other_rollback():
+    """Check that waiting threads are also woken up by a partial unshare."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1, blocking=True)
+    is_waiting = signal_waiting(pool)
+    first = pool.connection()
+    second = pool.connection()
+    con = first._con._con
+    rollback = con.rollback
+    shared = []
+    waiting = Thread(
+        target=lambda: shared.append(pool.connection()), daemon=True)
+
+    def rollback_slowly():
+        # simulate that the second thread calls rollback() at this moment,
+        # and that another thread then starts to wait for the connection
+        con.rollback = rollback
+        second.rollback()
+        waiting.start()
+        assert is_waiting.wait(5)
+        rollback()
+
+    first.begin()
+    cursor = first.cursor()
+    con.failing = ('select',)
+    con.rollback = rollback_slowly
+    database.available = False
+    with pytest.raises(database.OperationalError):
+        cursor.execute('select')
+    first.close()  # without calling rollback()
+    waiting.join(5)
+    assert not waiting.is_alive()
+    assert shared[0]._con is second._con
+
+
+def test_not_shared_when_error_in_transaction_during_ping():
+    """Check that the reaction to an error is also expected after a ping."""
+    database = mock_row_db.Database()
+    actions = []
+    pool = PooledDB(
+        database, maxshared=1, maxconnections=1,
+        ping=lambda _con: actions.pop()() if actions else True)
+    first = pool.connection()
+    actions.append(lambda: fail_in_transaction(database, first, 'execute'))
+    with pytest.raises(TooManyConnectionsError):
+        pool.connection()
+    assert not actions
+    assert not first._con._transaction
+    first.rollback()
+    pool.connection()
+
+
+def test_do_not_repeat_statement_when_connection_was_replaced(monkeypatch):
+    """Check that nothing is stored if the statement is reported as failed."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    cursor = second.cursor()
+    con = first._con._con
+    con.failing = ('insert',)
+    execute = mock_row_db.Cursor.execute
+
+    def execute_with_autocommit(self, *args):
+        execute(self, *args)
+        self.con.commit()
+
+    monkeypatch.setattr(
+        mock_row_db.Cursor, 'execute', execute_with_autocommit)
+    # simulate that the first thread could reconnect at this moment
+    database.on_connect = lambda: first._con._replace(con, database.connect())
+    with pytest.raises(database.OperationalError):
+        cursor.execute('insert', 'second')
+    assert first._con._con is not con
+    assert database.rows == []
+
+
 def test_do_not_end_transaction_after_late_replacement():
     """Check that another thread can replace the connection at any time."""
     database = mock_row_db.Database()
