@@ -419,9 +419,12 @@ class PooledDB:
         """Put a dedicated connection back into the idle cache."""
         with self._lock:
             if not self._maxcached or len(self._idle_cache) < self._maxcached:
+                was_closed = con._closed
                 con._reset(force=self._reset)  # rollback possible transaction
-                # the idle cache is not full, so put it there
-                self._idle_cache.append(con)  # append it to the idle cache
+                # if this was not possible, the connection has been closed
+                if was_closed or not con._closed:
+                    # the idle cache is not full, so put it there
+                    self._idle_cache.append(con)  # append it to the idle cache
             else:  # if the idle cache is already full,
                 con.close()  # then close the connection
             self._connections -= 1
@@ -606,7 +609,7 @@ class PooledSharedDBConnection:
             raise InvalidConnectionError
         try:
             getattr(self._con, method)()
-        finally:  # the transaction is also marked as ended after an error
+        finally:  # the transaction can also have ended after an error
             self._pool._transaction_ended()
 
     def __getattr__(self, name):

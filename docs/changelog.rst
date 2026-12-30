@@ -13,6 +13,13 @@ Bugfixes:
   another thread could then be lost or committed by mistake. This affects only
   pools with shared connections (``maxshared``). Thanks to William L (@liywjl)
   for reporting this problem (#59).
+* When a ``commit()`` or ``rollback()`` fails and the connection has not been
+  replaced, it is not treated as if the transaction had ended any more. Before,
+  other threads could commit changes from a transaction that was still open.
+  You should call ``rollback()`` or close the connection after such an error.
+  Until then, the connection is not shared and not reopened transparently.
+* Connections are closed instead of being reused by ``PooledDB`` and
+  ``PersistentDB`` if the pending transaction cannot be rolled back.
 * Threads waiting for a shared connection of a ``PooledDB`` are now woken up
   when another thread calls ``commit()`` or ``rollback()`` on it, even if that
   thread keeps the connection open.

@@ -206,7 +206,7 @@ class SteadyDBConnection:
         self._transaction_lock = Lock()  # protects this state
         self._begun = 0  # number of transactions that have been started
         self._ended = 0  # the last of these that has been ended
-        self._ending = 0  # number of threads that are ending a transaction
+        self._changing = 0  # number of threads starting or ending one now
         # proper initialization of the connection
         try:
             self._creator = creator.connect
@@ -393,7 +393,7 @@ class SteadyDBConnection:
             self._usage = 0
             self._ended = self._begun
             # must come last, since PooledDB can then share the connection
-            self._transaction = self._ending > 0
+            self._transaction = self._changing > 0
 
     def _replace(self, con):
         """Replace the database connection with the given one."""
@@ -409,22 +409,29 @@ class SteadyDBConnection:
         You can always close a tough connection with this method,
         and it will not complain if you close it more than once.
         """
+        con = self._con
         if not self._closed:
             with suppress(Exception):
-                self._con.close()
-            with self._transaction_lock:
+                con.close()
+        # begin() can also have been called on a closed connection
+        with self._transaction_lock:
+            # another thread can have replaced the connection in the meantime
+            if self._con is con:
                 self._ended = self._begun
-                self._transaction = self._ending > 0
+                self._transaction = self._changing > 0
                 self._closed = True
 
     def _reset(self, force=False):
         """Reset a tough connection.
 
         Rollback if forced or the connection was in a transaction.
+        If the transaction cannot be ended, the connection is closed.
         """
         if not self._closed and (force or self._transaction):
             with suppress(Exception):
                 self.rollback()
+        if self._transaction:
+            self._close()
 
     def _ping_check(self, ping=1, reconnect=True):
         """Check whether the connection is still alive.
@@ -525,64 +532,86 @@ class SteadyDBConnection:
         If the underlying driver supports this method, it will be called
         with the given parameters (e.g. for distributed transactions).
         """
-        self._mark_begun()
-        try:
-            begin = self._con.begin
-        except AttributeError:
-            pass
-        else:
-            begin(*args, **kwargs)
-            # mark it again, in case another thread that already shares the
-            # connection has ended a transaction before this one was started
-            self._mark_begun()
-
-    def _mark_begun(self):
-        """Mark the connection as being in a new transaction."""
+        # The connection stays marked while the transaction is being started,
+        # even if another thread sharing it ends a transaction meanwhile.
         with self._transaction_lock:
-            self._begun += 1
+            self._changing += 1
             self._transaction = True
+        try:
+            try:
+                begin = self._con.begin
+            except AttributeError:
+                pass
+            else:
+                begin(*args, **kwargs)
+        finally:
+            with self._transaction_lock:
+                self._changing -= 1
+                self._begun += 1
+                self._transaction = True
 
-    @contextmanager
-    def _ending_transaction(self):
-        """End the current transaction inside this context.
+    def _end_transaction(self, method):
+        """End a transaction with the given method of the connection.
 
         The connection stays marked as being in a transaction until the
-        context is left.  Otherwise, PooledDB could already share it with
+        method has finished.  Otherwise, PooledDB could already share it with
         other threads while the transaction is still being ended.  This also
         holds if the transaction was not started with begin().
 
+        If the method fails and the connection is not replaced, then the
+        transaction can still be open.  In this case, the connection also
+        stays marked, until the transaction is ended or it is closed.
+
         If another thread that already shares the connection calls begin()
-        in the meantime, then the connection stays marked afterwards.
+        in the meantime, then the connection stays marked afterwards as well.
         """
         with self._transaction_lock:
             begun = self._begun
-            self._ending += 1
+            self._changing += 1
             self._transaction = True
+        has_ended = False
         try:
-            yield
-        finally:
-            with self._transaction_lock:
-                self._ending -= 1
-                self._ended = max(self._ended, begun)
-                self._transaction = (
-                    self._ending > 0 or self._begun > self._ended)
-
-    def _end_transaction(self, method):
-        """End a transaction with the given method of the connection."""
-        with self._ending_transaction():
             try:
                 getattr(self._con, method)()
             except self._failures as error:  # cannot end the transaction
                 try:  # try to reopen the connection
                     con = self._create()
-                except Exception:  # noqa: S110
-                    pass
+                except Exception:
+                    self._abandon_transaction()
+                    has_ended = True
                 else:
+                    has_ended = True  # even if this is interrupted
                     self._replace(con)
                 raise error  # re-raise the original error
+            except Exception as error:
+                # there is nothing to end if transactions are not supported
+                has_ended = self._is_unsupported(error, method)
+                raise
+            has_ended = True
+        finally:
+            with self._transaction_lock:
+                self._changing -= 1
+                if has_ended:
+                    self._ended = max(self._ended, begun)
+                elif self._begun == self._ended:
+                    # not started with begin(), but still open
+                    self._begun += 1
+                self._transaction = (
+                    self._changing > 0 or self._begun > self._ended)
+
+    def _is_unsupported(self, error, method):
+        """Check whether the error means that the method is not supported."""
+        if isinstance(error, AttributeError):
+            return not hasattr(self._con, method)
+        unsupported = getattr(self._dbapi, 'NotSupportedError', None)
+        return unsupported is not None and isinstance(error, unsupported)
 
     def commit(self):
-        """Commit any pending transaction."""
+        """Commit any pending transaction.
+
+        If this fails, you should call rollback() or close the connection.
+        Until then, it can still be in the transaction and is treated so.
+        """
         self._end_transaction('commit')
 
     def rollback(self):
@@ -607,11 +636,20 @@ class SteadyDBConnection:
         """End a transaction after an error if reconnecting has failed.
 
         The old connection stays in use in this case.  If it is still alive,
-        then the transaction is still open on it, so it must be rolled back
-        before it is marked as ended.
+        then the transaction is still open on it, so it must be rolled back.
+        If this is not possible either, then the connection is closed.
         """
-        with self._ending_transaction(), suppress(Exception):
+        with self._transaction_lock:
+            begun = self._begun
+        try:
             self._con.rollback()
+        except Exception:
+            self._close()
+        else:
+            with self._transaction_lock:
+                self._ended = max(self._ended, begun)
+                self._transaction = (
+                    self._changing > 0 or self._begun > self._ended)
 
     def ping(self, *args, **kwargs):
         """Ping connection."""

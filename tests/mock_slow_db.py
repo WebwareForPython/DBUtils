@@ -45,12 +45,11 @@ class SlowConnection(mock_db.Connection):
         self.transaction = object()
 
     def _end(self, method):
-        try:
-            self.slow_database.work(
-                mock_db.OperationalError, mock_db.ProgrammingError)
-            method()
-        finally:
-            self.transaction = None
+        # the transaction stays open if this fails
+        self.slow_database.work(
+            mock_db.OperationalError, mock_db.ProgrammingError)
+        method()
+        self.transaction = None
 
     def commit(self):
         self._end(super().commit)
