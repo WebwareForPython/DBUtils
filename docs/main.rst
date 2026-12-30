@@ -414,6 +414,14 @@ Instead of this, you can also get a dedicated connection as follows::
 If you don't need it anymore, you should immediately return it to the
 pool with ``db.close()``. You can get another connection in the same way.
 
+Do not rely on the garbage collection for this, since it can take some time
+until it returns a connection that has not been closed.
+
+.. warning::
+    Do not use a pool to create the connections of another pool. This has no
+    advantage, and connections that have not been closed explicitly could then
+    be reused by the outer pool after they were returned to the inner pool.
+
 .. warning::
     In a threaded environment, never do the following::
 

@@ -455,6 +455,16 @@ Wenn Sie die Datenbankverbindung nicht mehr benötigen, sollten Sie diese sofort
 wieder mit ``db.close()`` an den Pool zurückgeben. Sie können auf die gleiche
 Weise eine neue Verbindung erhalten.
 
+Verlassen Sie sich hierfür nicht auf die automatische Speicherbereinigung, denn
+es kann einige Zeit dauern, bis diese eine nicht geschlossene Verbindung
+zurückgibt.
+
+.. warning::
+    Verwenden Sie keinen Pool, um die Verbindungen eines anderen Pools zu
+    erzeugen. Dies bringt keinen Vorteil, und nicht explizit geschlossene
+    Verbindungen könnten dann vom äußeren Pool wiederverwendet werden, nachdem
+    sie schon an den inneren Pool zurückgegeben wurden.
+
 .. warning::
     In einer Multithread-Umgebung benutzen Sie niemals::
 
