@@ -653,8 +653,8 @@ In autocommit mode, a statement that is repeated on a new connection can in rare
 cases be reported as failed although it has been stored, namely if another
 thread calls ``begin()`` on the same shared connection at this moment.
 
-It is planned that ``begin()`` will turn a shared connection into a dedicated
-one until you return it in DBUtils 3.3, so that nobody else can use it.
+This will probably be improved in DBUtils 3.3, so that nobody else can use a
+shared connection any more after you have called ``begin()``.
 
 
 Session settings and transactions

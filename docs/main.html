@@ -607,8 +607,8 @@ This only works if you have called <span class="docutils literal">begin()</span>
 <p>In autocommit mode, a statement that is repeated on a new connection can in rare
 cases be reported as failed although it has been stored, namely if another
 thread calls <span class="docutils literal">begin()</span> on the same shared connection at this moment.</p>
-<p>It is planned that <span class="docutils literal">begin()</span> will turn a shared connection into a dedicated
-one until you return it in DBUtils 3.3, so that nobody else can use it.</p>
+<p>This will probably be improved in DBUtils 3.3, so that nobody else can use a
+shared connection any more after you have called <span class="docutils literal">begin()</span>.</p>
 </section>
 <section id="session-settings-and-transactions">
 <h3>Session settings and transactions</h3>

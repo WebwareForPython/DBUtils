@@ -714,9 +714,9 @@ wird, in seltenen Fällen als fehlgeschlagen gemeldet werden, obwohl er
 gespeichert wurde, nämlich dann, wenn ein anderer Thread in diesem Moment
 ``begin()`` auf derselben gemeinsam genutzten Verbindung aufruft.
 
-Es ist geplant, dass in DBUtils 3.3 eine gemeinsam genutzte Verbindung durch
-``begin()`` bis zu ihrer Rückgabe zu einer dedizierten Verbindung wird, so dass
-niemand sonst sie benutzen kann.
+Dies wird in DBUtils 3.3 voraussichtlich verbessert, so dass niemand sonst eine
+gemeinsam genutzte Verbindung benutzen kann, nachdem Sie ``begin()`` aufgerufen
+haben.
 
 
 Sitzungseinstellungen und Transaktionen
