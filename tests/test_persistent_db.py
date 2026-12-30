@@ -17,6 +17,8 @@ import pytest
 
 from dbutils.persistent_db import NotSupportedError, PersistentDB, local
 
+from . import mock_row_db
+
 
 def test_version():
     """Check that the module and class versions are in sync."""
@@ -404,3 +406,45 @@ def test_dbapi_connection(dbapi):
     assert con is db._con
     cursor = db.cursor()
     assert cursor.dbapi_cursor is cursor._cursor
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_recover_when_rollback_has_failed(fallback):
+    """Check that a connection is usable again if it had to be closed."""
+    database = mock_row_db.Database()
+    persist = PersistentDB(database)
+    db = persist.connection()
+    con = db._con
+    db.begin()
+    db.cursor().execute('insert', 'first')
+    error = database.OperationalError if fallback else (
+        database.ProgrammingError)
+
+    def fail():
+        raise error
+
+    con.rollback = fail
+    database.available = False
+    db.close()
+    assert con.closed
+    database.available = True
+    db = persist.connection()
+    db.cursor().execute('insert', 'second')
+    db.commit()
+    assert database.rows == ['second']
+
+
+def test_replaced_connection_is_not_marked():
+    """Check that an error on an old connection does not affect a new one."""
+    database = mock_row_db.Database()
+    db = PersistentDB(database).connection()
+
+    def replace_and_fail():
+        # simulate that another thread replaces the connection
+        db._replace(database.connect())
+        raise database.ProgrammingError
+
+    db._con.commit = replace_and_fail
+    with pytest.raises(database.ProgrammingError):
+        db.commit()
+    assert not db._transaction

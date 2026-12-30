@@ -419,10 +419,8 @@ class PooledDB:
         """Put a dedicated connection back into the idle cache."""
         with self._lock:
             if not self._maxcached or len(self._idle_cache) < self._maxcached:
-                was_closed = con._closed
                 con._reset(force=self._reset)  # rollback possible transaction
-                # if this was not possible, the connection has been closed
-                if was_closed or not con._closed:
+                if not con._broken:  # closed since this was not possible
                     # the idle cache is not full, so put it there
                     self._idle_cache.append(con)  # append it to the idle cache
             else:  # if the idle cache is already full,

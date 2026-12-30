@@ -207,6 +207,7 @@ class SteadyDBConnection:
         self._begun = 0  # number of transactions that have been started
         self._ended = 0  # the last of these that has been ended
         self._changing = 0  # number of threads starting or ending one now
+        self._broken = False  # whether it had to be closed after an error
         # proper initialization of the connection
         try:
             self._creator = creator.connect
@@ -390,6 +391,7 @@ class SteadyDBConnection:
         with self._transaction_lock:
             self._con = con
             self._closed = False
+            self._broken = False
             self._usage = 0
             self._ended = self._begun
             # must come last, since PooledDB can then share the connection
@@ -403,13 +405,19 @@ class SteadyDBConnection:
         finally:
             self._store(con)
 
-    def _close(self):
+    def _close(self, con=None, broken=False):
         """Close the tough connection.
 
         You can always close a tough connection with this method,
         and it will not complain if you close it more than once.
+
+        If the connection is closed because of an error, it must be marked as
+        broken, so that it will be reopened before it is used again.  We cannot
+        rely on the failover mechanism here, since some database modules raise
+        an error for closed connections that does not belong to the failures.
         """
-        con = self._con
+        if con is None:
+            con = self._con
         if not self._closed:
             with suppress(Exception):
                 con.close()
@@ -420,6 +428,7 @@ class SteadyDBConnection:
                 self._ended = self._begun
                 self._transaction = self._changing > 0
                 self._closed = True
+                self._broken = broken
 
     def _reset(self, force=False):
         """Reset a tough connection.
@@ -431,7 +440,7 @@ class SteadyDBConnection:
             with suppress(Exception):
                 self.rollback()
         if self._transaction:
-            self._close()
+            self._close(broken=True)
 
     def _ping_check(self, ping=1, reconnect=True):
         """Check whether the connection is still alive.
@@ -532,11 +541,11 @@ class SteadyDBConnection:
         If the underlying driver supports this method, it will be called
         with the given parameters (e.g. for distributed transactions).
         """
+        if self._broken:
+            self._replace(self._create())
         # The connection stays marked while the transaction is being started,
         # even if another thread sharing it ends a transaction meanwhile.
-        with self._transaction_lock:
-            self._changing += 1
-            self._transaction = True
+        self._start_change()
         try:
             try:
                 begin = self._con.begin
@@ -549,6 +558,28 @@ class SteadyDBConnection:
                 self._changing -= 1
                 self._begun += 1
                 self._transaction = True
+
+    def _start_change(self):
+        """Mark the connection while a transaction is started or ended.
+
+        Returns the last transaction that has been started until now.
+        """
+        with self._transaction_lock:
+            self._changing += 1
+            self._transaction = True
+            return self._begun
+
+    def _finish_ending(self, begun, has_ended=True):
+        """Update the mark after trying to end the given transaction."""
+        with self._transaction_lock:
+            self._changing -= 1
+            if has_ended:
+                self._ended = max(self._ended, begun)
+            elif self._begun == self._ended:
+                # not started with begin(), but still open
+                self._begun += 1
+            self._transaction = (
+                self._changing > 0 or self._begun > self._ended)
 
     def _end_transaction(self, method):
         """End a transaction with the given method of the connection.
@@ -565,14 +596,16 @@ class SteadyDBConnection:
         If another thread that already shares the connection calls begin()
         in the meantime, then the connection stays marked afterwards as well.
         """
-        with self._transaction_lock:
-            begun = self._begun
-            self._changing += 1
-            self._transaction = True
+        if self._broken:  # the transaction has already been lost
+            if method == 'commit':
+                raise self._failure
+            return
+        begun = self._start_change()
         has_ended = False
+        old_con = self._con
         try:
             try:
-                getattr(self._con, method)()
+                getattr(old_con, method)()
             except self._failures as error:  # cannot end the transaction
                 try:  # try to reopen the connection
                     con = self._create()
@@ -585,19 +618,14 @@ class SteadyDBConnection:
                 raise error  # re-raise the original error
             except Exception as error:
                 # there is nothing to end if transactions are not supported
-                has_ended = self._is_unsupported(error, method)
+                # or if another thread has replaced the connection
+                has_ended = (
+                    self._is_unsupported(error, method)
+                    or self._con is not old_con)
                 raise
             has_ended = True
         finally:
-            with self._transaction_lock:
-                self._changing -= 1
-                if has_ended:
-                    self._ended = max(self._ended, begun)
-                elif self._begun == self._ended:
-                    # not started with begin(), but still open
-                    self._begun += 1
-                self._transaction = (
-                    self._changing > 0 or self._begun > self._ended)
+            self._finish_ending(begun, has_ended)
 
     def _is_unsupported(self, error, method):
         """Check whether the error means that the method is not supported."""
@@ -639,17 +667,17 @@ class SteadyDBConnection:
         then the transaction is still open on it, so it must be rolled back.
         If this is not possible either, then the connection is closed.
         """
-        with self._transaction_lock:
-            begun = self._begun
+        begun = self._start_change()
+        has_ended = False
+        con = self._con
         try:
-            self._con.rollback()
-        except Exception:
-            self._close()
-        else:
-            with self._transaction_lock:
-                self._ended = max(self._ended, begun)
-                self._transaction = (
-                    self._changing > 0 or self._begun > self._ended)
+            try:
+                con.rollback()
+            except Exception:
+                self._close(con, broken=True)
+            has_ended = True
+        finally:
+            self._finish_ending(begun, has_ended)
 
     def ping(self, *args, **kwargs):
         """Ping connection."""
@@ -667,9 +695,9 @@ class SteadyDBConnection:
             self._ping_check(2)
         overused = False
         try:
-            # check whether the connection has been used too often
-            if (self._maxusage and self._usage >= self._maxusage
-                    and not transaction):
+            # check whether the connection has been used too often or is broken
+            if not transaction and (self._broken or (
+                    self._maxusage and self._usage >= self._maxusage)):
                 overused = True
                 raise self._failure
             cursor = self._con.cursor(*args, **kwargs)  # try to get a cursor
@@ -829,8 +857,9 @@ class SteadyDBCursor:
             overused = False
             try:
                 # check whether the connection has been used too often
-                if (con._maxusage and con._usage >= con._maxusage
-                        and not transaction):
+                # or is broken
+                if not transaction and (con._broken or (
+                        con._maxusage and con._usage >= con._maxusage)):
                     overused = True
                     raise con._failure
                 if execute:

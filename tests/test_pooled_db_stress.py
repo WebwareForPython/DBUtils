@@ -4,9 +4,11 @@ Many threads use a pool in random ways at the same time, with a mock database
 module that is slow and sometimes fails.  It keeps track of the transactions
 independently of DBUtils, so that the following can be checked:
 
-* A connection is never newly shared while a transaction is open on it.
+* A connection is never newly shared while a transaction is open on it,
+  or while a commit or rollback is running.
 * No thread waits forever for a connection.
-* All connections are returned to the pool and not in a transaction then.
+* All connections are returned to the pool, are not in a transaction then,
+  and can be used again.
 
 This can only find problems, but not prove that there are none.  A failure
 always indicates a real problem, even if it cannot be reproduced every time.
@@ -22,7 +24,7 @@ import pytest
 
 from dbutils.pooled_db import PooledDB, SharedDBConnection
 
-from . import mock_db
+from .mock_row_db import Error
 from .mock_slow_db import SlowDatabase
 
 NUM_THREADS = 8
@@ -38,8 +40,8 @@ def use_connection(pool, random):
             if random.random() < 0.6:
                 con.begin()
             try:
-                con.cursor().execute('select test')
-            except mock_db.Error:
+                con.cursor().execute('select')
+            except Error:
                 if random.random() < 0.5:
                     con.rollback()
                 raise
@@ -73,25 +75,26 @@ def test_stress(monkeypatch, maxshared, maxconnections, reset, seed):
     def checked_share(shared_con):
         con = shared_con.con
         dbapi_con = con._con
-        transaction = dbapi_con.transaction
-        # DBUtils must know about every transaction as long as it is open
-        if (transaction and not con._transaction
-                and dbapi_con.transaction is transaction
+        reasons = dbapi_con.get_reasons()
+        # DBUtils must know these reasons for as long as they exist
+        if (reasons and not con._transaction
+                and reasons & dbapi_con.get_reasons()
                 and con._con is dbapi_con):
             problems.append("shared in a transaction")
         share(shared_con)
 
     monkeypatch.setattr(SharedDBConnection, 'share', checked_share)
 
+    database = SlowDatabase(seed)
     pool = PooledDB(
-        SlowDatabase(seed), maxshared=maxshared,
+        database, maxshared=maxshared,
         maxconnections=maxconnections, blocking=True, reset=reset)
 
     def work(random):
         for _ in range(NUM_ROUNDS):
             try:
                 use_connection(pool, random)
-            except mock_db.Error:
+            except Error:
                 pass  # these errors are expected
             except Exception as error:
                 problems.append(repr(error))
@@ -112,3 +115,9 @@ def test_stress(monkeypatch, maxshared, maxconnections, reset, seed):
     assert not pool._shared_cache
     assert not any(con._transaction for con in pool._idle_cache)
     assert not any(con._con.transaction for con in pool._idle_cache)
+
+    # all idle connections must be usable, even after all of these errors
+    database.reliable = True
+    cons = [pool.dedicated_connection() for _ in pool._idle_cache[:]]
+    for con in cons:
+        con.cursor().execute('select')
