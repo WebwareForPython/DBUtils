@@ -313,6 +313,7 @@ class PooledDB:
         self._lock = Condition(SafeLock())
         self._connections = 0
         self._waiting = 0  # number of threads waiting for a transaction
+        self._finalized = False
         # Establish an initial number of idle database connections:
         idle = [self.dedicated_connection() for i in range(mincached)]
         while idle:
@@ -389,6 +390,7 @@ class PooledDB:
                     con = self.steady_connection()
                 else:
                     con._ping_check()  # check connection
+                con._pooled = True
                 con = PooledDedicatedDBConnection(self, con)
                 self._connections += 1
         return con
@@ -424,12 +426,14 @@ class PooledDB:
     def cache(self, con):
         """Put a dedicated connection back into the idle cache."""
         with self._lock:
-            if not self._maxcached or len(self._idle_cache) < self._maxcached:
+            if not self._finalized and (
+                    not self._maxcached
+                    or len(self._idle_cache) < self._maxcached):
                 con._reset(force=self._reset)  # rollback possible transaction
                 if not con._broken:  # closed since this was not possible
                     # the idle cache is not full, so put it there
                     self._idle_cache.append(con)  # append it to the idle cache
-            else:  # if the idle cache is already full,
+            else:  # if the idle cache is already full or not used any more,
                 con.close()  # then close the connection
             self._connections -= 1
             # wake up all threads, since some of them may be waiting for the
@@ -456,7 +460,8 @@ class PooledDB:
     def __del__(self):
         """Delete the pool."""
         # builtins (including Exceptions) might not exist anymore
-        try:  # noqa: SIM105
+        try:
+            self._finalized = True
             self.close()
         except:  # noqa: E722, S110
             pass

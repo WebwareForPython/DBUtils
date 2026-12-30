@@ -164,14 +164,21 @@ class SafeLock:
     def acquire(self, *args, **kwargs):
         """Acquire the lock."""
         _thread_state.locks += 1
-        acquired = self._lock.acquire(*args, **kwargs)
-        if not acquired:
-            _thread_state.locks -= 1
+        acquired = False
+        try:
+            acquired = self._lock.acquire(*args, **kwargs)
+        finally:
+            if not acquired:  # because of a timeout or an interrupt
+                self._released()
         return acquired
 
     def release(self):
         """Release the lock and run the postponed finalizers."""
         self._lock.release()
+        self._released()
+
+    @staticmethod
+    def _released():
         _thread_state.locks -= 1
         if not _thread_state.locks:
             _thread_state.run_finalizers()
@@ -188,8 +195,12 @@ class SafeLock:
         # Finalizers can now be run immediately.  If they return a connection,
         # this thread will be notified, since it is already registered.
         locks, _thread_state.locks = _thread_state.locks, 0
-        _thread_state.run_finalizers()
-        return locks, self._lock._release_save()
+        try:
+            _thread_state.run_finalizers()
+            return locks, self._lock._release_save()
+        except BaseException:  # interrupted while still holding the lock
+            _thread_state.locks = locks
+            raise
 
     def _acquire_restore(self, state):
         locks, lock_state = state
@@ -296,6 +307,7 @@ class SteadyDBConnection:
         # weak reference to a function that must be called when the connection
         # may have become shareable again
         self._shareable_again = None
+        self._pooled = False  # whether a pool takes care of closing it
         # proper initialization of the connection
         try:
             self._creator = creator.connect
@@ -498,8 +510,9 @@ class SteadyDBConnection:
         a transaction, unless this is the given one that has failed or the
         connection had to be closed, so that the transaction is lost anyway.
 
-        Returns whether the connection has been replaced.  If this is not the
-        case, then the new connection has been closed.
+        Returns zero if the connection has not been replaced.  In this case,
+        the new connection has been closed.  Otherwise, returns the number of
+        losses including this one.
         """
         with self._transaction_lock:
             replace = self._con is old_con and (
@@ -508,11 +521,12 @@ class SteadyDBConnection:
                     else self._begun == begun))
             if replace:
                 self._set_con(con)
+            losses = self._losses if replace else 0
         if replace:
             self._notify_pool()
         with suppress(Exception):
             (old_con if replace else con).close()
-        return replace
+        return losses
 
     def _is_replaceable(self, old_con):
         """Check whether the old database connection can still be replaced.
@@ -608,7 +622,7 @@ class SteadyDBConnection:
                 except Exception:  # noqa: S110
                     pass
                 else:
-                    alive = (self._replace(old_con, con)
+                    alive = (self._replace(old_con, con) > 0
                              or self._con is not old_con)
             return alive
         return None
@@ -754,16 +768,13 @@ class SteadyDBConnection:
             self._lost.discard(user)
 
     def _set_lost(self):
-        """Note that all changes have been lost (while holding the lock)."""
-        self._lost.update(self._active & (self._working | self._committing))
-        self._working.clear()
-        self._committing.clear()
-        self._losses += 1
+        """Note that all changes have been lost (while holding the lock).
 
-    def _get_losses(self):
-        """Get the number of losses before a user executes a statement."""
-        with self._transaction_lock:
-            return self._losses
+        If changes are just being committed, this depends on the result.
+        """
+        self._lost.update(self._active & self._working)
+        self._working.clear()
+        self._losses += 1
 
     def _finish_work(self, user, losses):
         """Note that a user has executed a statement.
@@ -898,6 +909,10 @@ class SteadyDBConnection:
                 has_ended = (
                     self._is_unsupported(error, method)
                     or self._con is not old_con)
+                if self._is_unsupported(error, method):
+                    with self._transaction_lock:
+                        self._working.update(self._committing)
+                        self._committing.clear()
                 raise
             has_ended = True
             if method == 'commit':
@@ -906,8 +921,10 @@ class SteadyDBConnection:
             else:
                 rolled_back = old_con
         finally:
-            with self._transaction_lock:  # these have not been stored
-                self._working.update(self._committing)
+            with self._transaction_lock:
+                # These have probably not been stored.  Even if the connection
+                # has been kept, the database can have rolled them back.
+                self._lost.update(self._active & self._committing)
                 self._committing.clear()
             self._finish_ending(begun, has_ended, rolled_back)
             self._set_informed(user)
@@ -1073,8 +1090,10 @@ class SteadyDBConnection:
         """Delete the steady connection."""
         # builtins (including Exceptions) might not exist anymore
         try:
-            self._shareable_again = None  # not in the pool any more
-            self._close()  # make sure the connection is closed
+            # The garbage collector can also call this when a pooled connection
+            # has just been returned to the pool by another finalizer.
+            if not self._pooled:
+                self._close()  # make sure the connection is closed
         except:  # noqa: E722, S110
             pass
 
@@ -1089,6 +1108,7 @@ class SteadyDBCursor:
         self._cursor_con = None  # the database connection of the cursor
         self._closed = True
         self._user = None  # the user of a shared connection
+        self._losses = 0  # their number before the last statement
         # nesting level of no_failover() contexts
         self._no_failover = 0
         # proper initialization of the cursor
@@ -1225,6 +1245,7 @@ class SteadyDBCursor:
             else:
                 self._check_con()
             old_con = self._cursor_con
+            self._losses = con._losses
             overused = False
             try:
                 # check whether the connection has been used too often
@@ -1254,6 +1275,7 @@ class SteadyDBCursor:
                 except Exception:  # noqa: S110
                     pass
                 else:
+                    self._losses = con._losses
                     try:  # and try one more time to execute
                         result = self._execute(
                             cursor2, name, args, kwargs)
@@ -1295,13 +1317,15 @@ class SteadyDBCursor:
                         else:
                             use2 = True
                         if use2:
-                            if not con._replace(old_con, con2):
+                            losses = con._replace(old_con, con2)
+                            if not losses:
                                 # another thread has just replaced the old
                                 # connection or started a transaction on it,
                                 # so the new one had to be closed, and the
                                 # statement has only taken effect if the
                                 # database is in autocommit mode
                                 raise error
+                            self._losses = losses
                             self._set_cursor(cursor2, con2)
                             con._usage += 1
                             if error2:
@@ -1317,11 +1341,10 @@ class SteadyDBCursor:
                 return result
 
         def tracked_method(*args, **kwargs):
-            con, user = self._con, self._user
-            losses = con._get_losses()
-            result = tough_method(*args, **kwargs)
-            con._finish_work(user, losses)
-            return result
+            try:
+                return tough_method(*args, **kwargs)
+            finally:  # a failed statement can also have made changes
+                self._con._finish_work(self._user, self._losses)
 
         return tough_method if self._user is None else tracked_method
 

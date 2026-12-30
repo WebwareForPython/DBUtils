@@ -38,7 +38,8 @@ Bugfixes:
   transaction but kept the connection, or when other threads were waiting for
   another kind of connection.
 * Fixed ``PooledDB`` giving the same connection to several users when the garbage
-  collection returned another connection at the same time.
+  collection returned another connection at the same time, and connections being
+  closed by the garbage collection although they had just been returned.
 * Cursors that have been created before a connection was replaced now use the
   new connection.
 

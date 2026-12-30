@@ -2166,7 +2166,8 @@ def test_shareable_when_changes_were_committed_by_others():
     assert pool.connection()._con is second._con
 
 
-def test_transaction_lost_after_failed_commit_of_others():
+@pytest.mark.parametrize("rolled_back_by", ["user", "database"])
+def test_transaction_lost_after_failed_commit_of_others(rolled_back_by):
     """Check that a failed commit is not mistaken for a successful one."""
     database = mock_row_db.Database()
     pool = PooledDB(database, maxshared=1, maxconnections=1)
@@ -2179,9 +2180,122 @@ def test_transaction_lost_after_failed_commit_of_others():
     with pytest.raises(database.IntegrityError):
         second.commit()
     del con.commit
+    if rolled_back_by == 'user':
+        second.rollback()
+    else:
+        con.pending = []  # e.g. because of a deferred constraint
+    with pytest.raises(database.OperationalError):
+        first.commit()
+    assert not database.rows
+
+
+def test_transaction_kept_when_commit_is_not_supported():
+    """Check that nothing is lost by a commit that does nothing."""
+    database = mock_row_db.Database()
+    database.NotSupportedError = type('NotSupportedError', (Exception,), {})
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    first.begin()
+    first.cursor().execute('insert', 'first')
+    con = first._con._con
+    con.commit = fail_with(database.NotSupportedError)
+    with pytest.raises(database.NotSupportedError):
+        second.commit()
+    del con.commit
+    first.commit()
+    assert database.rows == ['first']
+    first.begin()
+    first.cursor().execute('insert', 'second')
+    con.commit = fail_with(database.NotSupportedError)
+    with pytest.raises(database.NotSupportedError):
+        second.commit()
+    del con.commit
     second.rollback()
     with pytest.raises(database.OperationalError):
         first.commit()
+
+
+def test_transaction_lost_after_statement_has_partly_failed():
+    """Check that a failed statement can also have made changes."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    first.begin()
+    cursor = first.cursor()
+    execute = cursor._cursor.execute
+
+    def execute_partly(*args):
+        execute(*args)
+        raise database.ProgrammingError
+
+    cursor._cursor.execute = execute_partly
+    with pytest.raises(database.ProgrammingError):
+        cursor.execute('insert', 'row')
+    second.rollback()
+    with pytest.raises(database.OperationalError):
+        first.commit()
+
+
+@pytest.mark.parametrize("failing", ["statement", "cursor"])
+def test_own_reconnection_is_no_loss(failing):
+    """Check that a statement repeated on a new connection is not lost."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    first.begin()
+    first.cursor().execute('insert', 'first')
+    second.commit()  # also ends the transaction of the first user
+    cursor = first.cursor()
+    con = first._con._con
+    con.failing = ('insert',)
+    if failing == 'cursor':
+        con.cursor = fail_with(database.OperationalError)
+    cursor.execute('insert', 'second')
+    assert first._con._con is not con
+    first.commit()
+    assert database.rows == ['first', 'second']
+
+
+def test_no_loss_when_replaced_after_commit():
+    """Check that only the result of a commit is relevant."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    third = pool.connection()
+    first.begin()
+    first.cursor().execute('insert', 'first')
+    cursor = third.cursor()
+    con = first._con._con
+    commit = con.commit
+
+    def commit_and_fail():
+        commit()
+        # simulate that the statement fails before the commit has returned
+        con.failing = ('select',)
+        with pytest.raises(database.OperationalError):
+            cursor.execute('select')
+
+    con.commit = commit_and_fail
+    second.commit()
+    assert first._con._con is not con
+    first.commit()
+    assert database.rows == ['first']
+
+
+def test_changes_before_begin_are_not_tracked():
+    """Check that only changes after calling begin() are relevant."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    first.cursor().execute('insert', 'before')
+    first.begin()
+    second.rollback()
+    first.commit()
     assert not database.rows
 
 
@@ -2399,12 +2513,86 @@ def test_finalizer_while_waiting():
         wait_lock()
 
     pool._wait_lock = collect_and_wait
-    waiting = Thread(
-        target=lambda: cons.append(pool.connection()), daemon=True)
+    locks = []
+
+    def connect():
+        cons.append(pool.connection())
+        locks.append(steady_db._thread_state.locks)
+
+    waiting = Thread(target=connect, daemon=True)
     waiting.start()
     waiting.join(5)
     assert not waiting.is_alive()
     assert pool._connections == 1
+    assert locks == [0]
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_safe_lock_that_cannot_be_acquired(monkeypatch, interrupted):
+    """Check that finalizers are not postponed forever in this case."""
+    finalized = []
+
+    class BusyLock:
+        def acquire(self):
+            steady_db.finalize(lambda: finalized.append(True))
+            assert not finalized
+            if interrupted:
+                raise KeyboardInterrupt
+            return False
+
+    monkeypatch.setattr(steady_db, 'RLock', BusyLock)
+    lock = steady_db.SafeLock()
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt):
+            lock.acquire()
+    else:
+        assert not lock.acquire()
+    assert finalized
+    assert steady_db._thread_state.locks == 0
+
+
+def test_interrupted_when_starting_to_wait():
+    """Check that the state is correct if a finalizer is interrupted."""
+    condition = steady_db.SafeLock()
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    with condition:
+        steady_db.finalize(interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            condition._release_save()
+        assert steady_db._thread_state.locks == 1
+    assert steady_db._thread_state.locks == 0
+
+
+@pytest.mark.parametrize("shareable", [True, False])
+@pytest.mark.parametrize("pool_first", [True, False])
+def test_collect_connection_in_cycle(shareable, pool_first):
+    """Check that a collected connection is not closed in the pool."""
+
+    class Holder:
+        pass
+
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1, ping=0)
+    gc.disable()
+    try:
+        holder = Holder()
+        holder.con, holder.itself = pool.connection(shareable), holder
+        con = holder.con._con._con
+        if pool_first:  # the pool is not used any more as well
+            holder.pool = pool
+            del pool
+        del holder
+        gc.collect()
+    finally:
+        gc.enable()
+    assert con.closed == pool_first
+    if not pool_first:
+        db = pool.connection(shareable)
+        assert db._con._con is con
+        db.cursor().execute('select')
 
 
 @pytest.mark.parametrize("method", ["rollback", "commit"])
