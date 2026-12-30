@@ -661,13 +661,16 @@ können:</p>
 <p>Wenn Ihre Transaktion verloren gegangen ist, weil andere sie zurückgerollt haben
 oder weil in einem anderen Thread ein Fehler aufgetreten ist, dann meldet Ihr
 <span class="docutils literal">commit()</span> einen Fehler, so dass Sie die Transaktion wiederholen können. Dies
-funktioniert nur, wenn Sie <span class="docutils literal">begin()</span> aufgerufen haben.</p>
+ist der erste der unter <span class="docutils literal">failures</span> angegebenen Fehler, standardmäßig ein
+<span class="docutils literal">OperationalError</span>. Er wird auch gemeldet, wenn Sie nur Daten gelesen haben.
+Dies funktioniert nur, wenn Sie <span class="docutils literal">begin()</span> aufgerufen haben.</p>
 <p>Im Autocommit-Modus kann ein Befehl, der auf einer neuen Verbindung wiederholt
 wird, in seltenen Fällen als fehlgeschlagen gemeldet werden, obwohl er
 gespeichert wurde, nämlich dann, wenn ein anderer Thread in diesem Moment
 <span class="docutils literal">begin()</span> auf derselben gemeinsam genutzten Verbindung aufruft.</p>
-<p>Es ist geplant, dass Sie in DBUtils 3.3 durch <span class="docutils literal">begin()</span> immer eine eigene
-Verbindung erhalten.</p>
+<p>Es ist geplant, dass in DBUtils 3.3 eine gemeinsam genutzte Verbindung durch
+<span class="docutils literal">begin()</span> bis zu ihrer Rückgabe zu einer dedizierten Verbindung wird, so dass
+niemand sonst sie benutzen kann.</p>
 </section>
 <section id="sitzungseinstellungen-und-transaktionen">
 <h3>Sitzungseinstellungen und Transaktionen</h3>

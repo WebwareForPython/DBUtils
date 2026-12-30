@@ -10,6 +10,7 @@ Copyright and credit info:
 * This test was contributed by Christoph Zwerschke
 """
 
+import gc
 from queue import Empty, Queue
 from threading import Event, Thread
 
@@ -2111,6 +2112,136 @@ def test_commit_fails_when_transaction_was_lost(reason):
     assert database.rows == [*rows, 'again']
 
 
+@pytest.mark.parametrize("fatal", [None, False])
+def test_other_error_does_not_hide_lost_transaction(fatal):
+    """Check that only errors about the connection count as information."""
+    database = mock_row_db.Database()
+    error = (database.ProgrammingError if fatal is None
+             else database.OperationalError)
+    pool = PooledDB(
+        database, maxshared=1, maxconnections=1,
+        isfatal=None if fatal is None else lambda _error: fatal)
+    first = pool.connection()
+    second = pool.connection()
+    first.begin()
+    first.cursor().execute('insert', 'first')
+    second.rollback()
+    con = first._con._con
+    con.cursor = fail_with(error)
+    with pytest.raises(error):
+        first.cursor()
+    del con.cursor
+    with pytest.raises(database.OperationalError):
+        first.commit()
+    assert not database.rows
+
+
+@pytest.mark.parametrize("ending", [("rollback",), ("commit", "rollback")])
+def test_commit_succeeds_when_nothing_was_lost(ending):
+    """Check that others can end a transaction when it does no harm."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    first.begin()
+    if ending[0] == 'commit':
+        first.cursor().execute('insert', 'before')
+    for method in ending:
+        getattr(second, method)()
+    first.cursor().execute('insert', 'after')
+    first.commit()
+    assert database.rows == ['before', 'after'][-len(ending):]
+
+
+def test_shareable_when_changes_were_committed_by_others():
+    """Check that a user can leave when nothing is left to be done."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    first.begin()
+    first.cursor().execute('insert', 'first')
+    second.commit()
+    first.close()
+    assert pool.connection()._con is second._con
+
+
+def test_transaction_lost_after_failed_commit_of_others():
+    """Check that a failed commit is not mistaken for a successful one."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    first.begin()
+    first.cursor().execute('insert', 'first')
+    con = first._con._con
+    con.commit = fail_with(database.IntegrityError)
+    with pytest.raises(database.IntegrityError):
+        second.commit()
+    del con.commit
+    second.rollback()
+    with pytest.raises(database.OperationalError):
+        first.commit()
+    assert not database.rows
+
+
+@pytest.mark.parametrize("method", ["commit", "rollback", "both"])
+def test_commit_when_others_end_transaction_during_statement(method):
+    """Check that changes are tracked while they are being made."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    first.begin()
+    cursor = first.cursor()
+    execute = cursor._cursor.execute
+
+    def execute_slowly(*args):
+        if method != 'rollback':
+            second.commit()
+        execute(*args)
+        if method != 'commit':
+            second.rollback()
+
+    cursor._cursor.execute = execute_slowly
+    cursor.execute('insert', 'row')
+    if method == 'commit':
+        second.rollback()
+    with pytest.raises(database.OperationalError):
+        first.commit()
+    assert not database.rows
+
+
+@pytest.mark.parametrize("state", ["replaced", "kept", "broken"])
+def test_wake_up_when_abandoned_transaction_fails(state):
+    """Check that threads are notified if a user has left a transaction."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1, blocking=True)
+    is_waiting = signal_waiting(pool)
+    first = pool.connection()
+    second = pool.connection()
+    first.begin()
+    first.close()  # forgets to end the transaction
+    shared = []
+    waiting = Thread(
+        target=lambda: shared.append(pool.connection()), daemon=True)
+    waiting.start()
+    assert is_waiting.wait(5)
+    con = second._con._con
+    database.available = state == 'replaced'
+    if state == 'broken':
+        con.rollback = fail_with(database.OperationalError)
+    cursor = second.cursor()
+    con.failing = ('select',)
+    with pytest.raises(database.OperationalError):
+        cursor.execute('select')
+    database.available = True
+    # the second thread keeps the connection, but has no transaction
+    waiting.join(5)
+    assert not waiting.is_alive()
+    assert shared[0]._con is second._con
+
+
 @pytest.mark.parametrize("again", [True, False])
 def test_commit_succeeds_after_user_was_told_about_loss(again):
     """Check that the same loss is not reported twice."""
@@ -2213,6 +2344,67 @@ def test_finalizer_while_state_is_locked():
         assert pool._connections == 2
     assert pool._connections == 0
     assert len(pool._idle_cache) == 2
+
+
+def test_finalizer_while_pool_is_locked():
+    """Check that garbage collection cannot change the pool while in use."""
+    collecting = []
+
+    def pinger(_con):
+        if collecting:
+            gc.collect()
+        return True
+
+    class Holder:
+        pass
+
+    pool = PooledDB(
+        mock_row_db.Database(), maxshared=2, maxconnections=2,
+        ping=(1, pinger))
+    gc.disable()
+    try:
+        first = pool.connection()
+        holder = Holder()
+        holder.con, holder.itself = pool.connection(), holder
+        del holder
+        second = pool.connection()
+        assert second._con is first._con
+        collecting.append(True)
+        third = pool.connection()
+        collecting.clear()
+    finally:
+        gc.enable()
+    # the third user has got the connection that was finalized meanwhile
+    assert third._con is not first._con
+    assert third._shared_con.shared == 1
+    with pytest.raises(TooManyConnectionsError):
+        pool.dedicated_connection()
+    assert pool._connections == 2
+    for con in (first, second, third):
+        con.close()
+    assert pool._connections == 0
+    assert len(pool._idle_cache) == 2
+
+
+def test_finalizer_while_waiting():
+    """Check that a waiting thread can finalize a connection itself."""
+    pool = PooledDB(
+        mock_row_db.Database(), maxconnections=1, blocking=True)
+    cons = [pool.connection()]
+    wait_lock = pool._wait_lock
+
+    def collect_and_wait():
+        cons.clear()  # simulate garbage collection at this moment
+        assert pool._connections == 1
+        wait_lock()
+
+    pool._wait_lock = collect_and_wait
+    waiting = Thread(
+        target=lambda: cons.append(pool.connection()), daemon=True)
+    waiting.start()
+    waiting.join(5)
+    assert not waiting.is_alive()
+    assert pool._connections == 1
 
 
 @pytest.mark.parametrize("method", ["rollback", "commit"])

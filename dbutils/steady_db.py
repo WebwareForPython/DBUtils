@@ -136,35 +136,69 @@ class _ThreadState(local):
     """State of the current thread, needed for finalizers."""
 
     def __init__(self):
-        self.locks = 0  # number of state locks held by this thread
+        self.locks = 0  # number of safe locks held by this thread
         self.finalizers = []  # must be called when they are released
+
+    def run_finalizers(self):
+        """Call all postponed finalizers."""
+        while self.finalizers:
+            with suppress(Exception):
+                self.finalizers.pop()()
 
 
 _thread_state = _ThreadState()
 
 
-class _StateLock:
-    """A lock protecting the state of a connection.
+class SafeLock:
+    """A reentrant lock that is safe even with garbage collection.
 
-    While it is held, no other locks must be acquired, since this could result
-    in a deadlock.  But the garbage collector can run finalizers at any time,
-    so these are postponed until the lock has been released.
+    The garbage collector can run finalizers at any time, so that they could
+    change the state protected by the lock or cause a deadlock by acquiring
+    another lock.  Therefore, the finalizers of pooled connections are
+    postponed until the current thread has released all of these locks.
     """
 
     def __init__(self):
         self._lock = RLock()
 
-    def __enter__(self):
+    def acquire(self, *args, **kwargs):
+        """Acquire the lock."""
         _thread_state.locks += 1
-        self._lock.acquire()
+        acquired = self._lock.acquire(*args, **kwargs)
+        if not acquired:
+            _thread_state.locks -= 1
+        return acquired
 
-    def __exit__(self, *_exc):
+    def release(self):
+        """Release the lock and run the postponed finalizers."""
         self._lock.release()
         _thread_state.locks -= 1
         if not _thread_state.locks:
-            while _thread_state.finalizers:
-                with suppress(Exception):
-                    _thread_state.finalizers.pop()()
+            _thread_state.run_finalizers()
+
+    def __enter__(self):
+        self.acquire()
+
+    def __exit__(self, *_exc):
+        self.release()
+
+    # The following methods are used by threading.Condition when waiting:
+
+    def _release_save(self):
+        # Finalizers can now be run immediately.  If they return a connection,
+        # this thread will be notified, since it is already registered.
+        locks, _thread_state.locks = _thread_state.locks, 0
+        _thread_state.run_finalizers()
+        return locks, self._lock._release_save()
+
+    def _acquire_restore(self, state):
+        locks, lock_state = state
+        self._lock._acquire_restore(lock_state)
+        _thread_state.locks = locks
+
+    def __getattr__(self, name):
+        # different Python versions need different additional methods
+        return getattr(self._lock, name)
 
 
 def finalize(function):
@@ -246,7 +280,7 @@ class SteadyDBConnection:
         self._closed = True
         # state of the transaction, needed by the finalizer as well
         self._transaction = False  # whether in a transaction (or ending it)
-        self._transaction_lock = _StateLock()  # protects this state
+        self._transaction_lock = SafeLock()  # protects this state
         self._ending_lock = RLock()  # only one thread can end a transaction
         self._begun = 0  # number of transactions that have been started
         self._ended = 0  # the last of these that has been ended
@@ -255,7 +289,10 @@ class SteadyDBConnection:
         # The following is only used for shared connections in a PooledDB:
         self._users = set()  # users that have not ended their transaction yet
         self._active = set()  # those that have not got an error in it
+        self._working = set()  # those that have executed statements in it
+        self._committing = set()  # those whose changes are being committed
         self._lost = set()  # those that lost it without having been told
+        self._losses = 0  # how often this could have happened
         # weak reference to a function that must be called when the connection
         # may have become shareable again
         self._shareable_again = None
@@ -450,7 +487,7 @@ class SteadyDBConnection:
         self._usage = 0
         self._ended = self._begun
         self._transaction = self._changing > 0
-        self._lost.update(self._active)
+        self._set_lost()
 
     def _replace(self, old_con, con, begun=None):
         """Replace the old database connection with the given new one.
@@ -650,6 +687,7 @@ class SteadyDBConnection:
             if user is not None:
                 self._users.add(user)
                 self._active.add(user)
+                self._working.discard(user)
                 self._lost.discard(user)
             con = self._con
         try:
@@ -689,14 +727,16 @@ class SteadyDBConnection:
     def _remove_user(self, user):
         """Remove a user that has ended their transaction."""
         with self._transaction_lock:
-            for users in (self._users, self._active, self._lost):
+            for users in (self._users, self._active, self._working,
+                          self._committing, self._lost):
                 users.discard(user)
         self._notify_pool()
 
     def _leave(self, user):
         """Remove a user that does not use the connection any more."""
         with self._transaction_lock:
-            if user in self._active and self._begun == self._ended:
+            if (user in self._active and user in self._working
+                    and self._begun == self._ended):
                 # The transaction of this user has been ended by others, but
                 # there can still be changes that have been made after that.
                 self._begun += 1
@@ -712,6 +752,28 @@ class SteadyDBConnection:
         with self._transaction_lock:
             self._active.discard(user)
             self._lost.discard(user)
+
+    def _set_lost(self):
+        """Note that all changes have been lost (while holding the lock)."""
+        self._lost.update(self._active & (self._working | self._committing))
+        self._working.clear()
+        self._committing.clear()
+        self._losses += 1
+
+    def _get_losses(self):
+        """Get the number of losses before a user executes a statement."""
+        with self._transaction_lock:
+            return self._losses
+
+    def _finish_work(self, user, losses):
+        """Note that a user has executed a statement.
+
+        Its changes can also have been lost while it was being executed.
+        """
+        with self._transaction_lock:
+            self._working.add(user)
+            if self._losses != losses and user in self._active:
+                self._lost.add(user)
 
     def _notify_pool(self):
         """Tell the pool that the connection may have become shareable.
@@ -758,7 +820,7 @@ class SteadyDBConnection:
         with self._transaction_lock:
             if rolled_back is not None and self._con is rolled_back:
                 # this also affects all others who are sharing the connection
-                self._lost.update(self._active)
+                self._set_lost()
             self._changing -= 1
             if has_ended:
                 self._ended = max(self._ended, begun)
@@ -811,6 +873,10 @@ class SteadyDBConnection:
                     " of the shared connection.")
             begun = self._start_change()
             old_con = self._con
+            if method == 'commit':
+                # statements executed from now on may not be committed
+                self._committing.update(self._working)
+                self._working.clear()
         has_ended = False
         rolled_back = None
         try:
@@ -834,9 +900,15 @@ class SteadyDBConnection:
                     or self._con is not old_con)
                 raise
             has_ended = True
-            if method != 'commit':
+            if method == 'commit':
+                with self._transaction_lock:
+                    self._committing.clear()  # these have been stored
+            else:
                 rolled_back = old_con
         finally:
+            with self._transaction_lock:  # these have not been stored
+                self._working.update(self._committing)
+                self._committing.clear()
             self._finish_ending(begun, has_ended, rolled_back)
             self._set_informed(user)
 
@@ -1243,7 +1315,15 @@ class SteadyDBCursor:
             else:
                 con._usage += 1
                 return result
-        return tough_method
+
+        def tracked_method(*args, **kwargs):
+            con, user = self._con, self._user
+            losses = con._get_losses()
+            result = tough_method(*args, **kwargs)
+            con._finish_work(user, losses)
+            return result
+
+        return tough_method if self._user is None else tracked_method
 
     def __getattr__(self, name):
         """Inherit methods and attributes of underlying cursor."""

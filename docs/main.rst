@@ -645,14 +645,16 @@ because there are too many connections.
 
 If your transaction has been lost because others have rolled it back or because
 of an error in another thread, then your ``commit()`` raises an error, so that
-you can repeat the transaction. This only works if you have called ``begin()``.
+you can repeat the transaction. This is the first one of the ``failures``, by
+default an ``OperationalError``. It is also raised if you have only read data.
+This only works if you have called ``begin()``.
 
 In autocommit mode, a statement that is repeated on a new connection can in rare
 cases be reported as failed although it has been stored, namely if another
 thread calls ``begin()`` on the same shared connection at this moment.
 
-It is planned that ``begin()`` will always provide you with a connection of your
-own in DBUtils 3.3.
+It is planned that ``begin()`` will turn a shared connection into a dedicated
+one until you return it in DBUtils 3.3, so that nobody else can use it.
 
 
 Session settings and transactions

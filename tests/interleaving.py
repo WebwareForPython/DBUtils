@@ -131,6 +131,8 @@ class Scheduler:
         step = len(self.steps)
         if step < len(self.order):
             number = self.order[step]
+            if number not in possible:
+                raise RuntimeError("The order cannot be repeated.")
         elif last in possible:
             number = last
         else:
@@ -184,7 +186,7 @@ def wait_until(condition):
 class SwitchingCondition:
     """A replacement for Condition and RLock that can switch threads."""
 
-    def __init__(self):
+    def __init__(self, _lock=None):
         """Set the initial state."""
         self.owner = None
         self.depth = 0

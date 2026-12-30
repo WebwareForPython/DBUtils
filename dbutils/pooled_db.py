@@ -159,7 +159,7 @@ from threading import Condition
 from weakref import WeakMethod
 
 from . import __version__
-from .steady_db import connect, finalize
+from .steady_db import SafeLock, connect, finalize
 
 __all__ = [
     'PooledDB', 'PooledDedicatedDBConnection',
@@ -310,7 +310,7 @@ class PooledDB:
         else:
             self._maxconnections = 0
         self._idle_cache = []  # the actual pool of idle connections
-        self._lock = Condition()
+        self._lock = Condition(SafeLock())
         self._connections = 0
         self._waiting = 0  # number of threads waiting for a transaction
         # Establish an initial number of idle database connections:
@@ -615,8 +615,10 @@ class PooledSharedDBConnection:
         con = self._get_con()
         try:
             cursor = con.cursor(*args, **kwargs)
-        except Exception:
-            con._set_informed(id(self))
+        except con._failures as error:
+            # other errors do not mean that the transaction has been lost
+            if con._fatal_check(error):
+                con._set_informed(id(self))
             raise
         cursor._user = id(self)
         return cursor

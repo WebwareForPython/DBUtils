@@ -32,8 +32,9 @@ class Database(mock_row_db.Database):
 
     The failures are given as a set of strings like "insert anna", where the
     operation fails only once for this row, and "break anna", where the
-    connection is broken as well.  With "connect", all attempts to reconnect
-    fail until the end of the test.
+    connection is broken as well.  With "wrong anna", the error does not mean
+    that there is a problem with the connection.  With "connect", all attempts
+    to reconnect fail until the end of the test.
     """
 
     def __init__(self, failures=()):
@@ -67,11 +68,13 @@ class Connection(mock_row_db.Connection):
         """Fail if this is requested for one of the rows."""
         failures = self.database.failures
         for row in rows:
-            for failure in (f'{operation} {row}', f'break {operation} {row}'):
+            for kind in ('', 'break ', 'wrong '):
+                failure = f'{kind}{operation} {row}'
                 if failure in failures:
                     failures.remove(failure)
-                    self.broken = failure.startswith('break')
-                    raise OperationalError
+                    self.broken = kind == 'break '
+                    raise (mock_row_db.ProgrammingError if kind == 'wrong '
+                           else OperationalError)
 
     def check(self):
         """Check whether the connection can be used."""
@@ -138,6 +141,7 @@ class Client:
         self.is_ending = False
         self.joined = []  # clients that got the connection meanwhile
         self.disturbed = False  # whether others have ended the transaction
+        self.has_worked = False  # whether something can have been lost
         self.rows = []
 
     def get_others(self):
@@ -157,7 +161,7 @@ class Client:
 
     def begin(self):
         """Start a transaction."""
-        self.disturbed = False
+        self.disturbed = self.has_worked = False
         self.rows = []
         # others can still get the connection until this has returned
         self.con.begin()
@@ -167,6 +171,7 @@ class Client:
 
     def insert(self):
         """Insert a row with the name of the client."""
+        self.has_worked = True
         row = self.name
         self.cursor = self.con.cursor()
         self.cursor.execute('insert', row)
@@ -196,7 +201,12 @@ class Client:
     def commit(self):
         """Commit and check that the rows have been stored."""
         in_transaction = self.in_transaction
-        self.end('commit')
+        try:
+            self.end('commit')
+        except OperationalError as error:
+            if 'was lost' in str(error):
+                assert self.has_worked, "there was nothing to be lost"
+            raise
         if in_transaction:  # must be noticed even if disturbed by others
             stored = self.steady_con._creator.__self__.rows
             for row in self.rows:
@@ -216,7 +226,8 @@ class Client:
         self.in_transaction = False
         # the connection can already be used by others before this has finished
         con, self.con = self.con, None
-        con.close()
+        if con:
+            con.close()
 
 
 # Different ways of using a connection
@@ -359,7 +370,9 @@ ALL_FAILURES = [
     ('break commit a',), ('break commit a', 'connect'),
     ('rollback a',), ('rollback a', 'connect'),
     ('insert a', 'rollback a', 'connect'),
-    ('commit a', 'rollback a', 'connect')]
+    ('commit a', 'rollback a', 'connect'),
+    ('wrong insert a',), ('wrong commit a',),
+    ('wrong insert a', 'break commit b'), ('wrong rollback a', 'commit b')]
 
 if os.environ.get('TEST_ALL_RACES'):
     FAILURES, SECOND_USES = ALL_FAILURES, USES
@@ -377,7 +390,10 @@ def test_transactions(monkeypatch, second, failures):
         failures, max_preemptions=1)
 
 
-@pytest.mark.parametrize("failures", FAILURES, ids=", ".join)
+@pytest.mark.parametrize("failures", [
+    # after such a rollback, the transaction can still be open
+    failures for failures in FAILURES if 'wrong rollback a' not in failures],
+    ids=", ".join)
 @pytest.mark.parametrize("first", [roll_back, use_no_transaction])
 def test_nobody_waits_forever(monkeypatch, first, failures):
     """Check that others can use the connection if it is not returned."""
@@ -396,6 +412,26 @@ def test_other_options(monkeypatch, failures, options):
     run_scenario(
         monkeypatch, [use_transaction, use_no_transaction],
         [use_transaction], failures, max_preemptions=1, **options)
+
+
+@pytest.mark.parametrize("failures", [
+    ('insert b',), ('insert b', 'connect'), ('break insert b', 'connect')],
+    ids=", ".join)
+def test_wake_up_after_abandoned_transaction(monkeypatch, failures):
+    """Check that others are notified if an error ends the transaction."""
+
+    def leave(client):
+        forget_to_end(client)
+        client.close()
+
+    def fail(client):
+        wait_until(lambda: not client.clients[0].con)
+        with suppress(mock_row_db.Error):
+            client.insert()
+
+    run_scenario(
+        monkeypatch, [leave, fail], [use_transaction],
+        failures, max_preemptions=1, keep=True)
 
 
 def test_unprotected_connection_is_detected(monkeypatch):

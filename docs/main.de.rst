@@ -705,15 +705,18 @@ Fehler, weil es zu viele Verbindungen gibt.
 Wenn Ihre Transaktion verloren gegangen ist, weil andere sie zurückgerollt haben
 oder weil in einem anderen Thread ein Fehler aufgetreten ist, dann meldet Ihr
 ``commit()`` einen Fehler, so dass Sie die Transaktion wiederholen können. Dies
-funktioniert nur, wenn Sie ``begin()`` aufgerufen haben.
+ist der erste der unter ``failures`` angegebenen Fehler, standardmäßig ein
+``OperationalError``. Er wird auch gemeldet, wenn Sie nur Daten gelesen haben.
+Dies funktioniert nur, wenn Sie ``begin()`` aufgerufen haben.
 
 Im Autocommit-Modus kann ein Befehl, der auf einer neuen Verbindung wiederholt
 wird, in seltenen Fällen als fehlgeschlagen gemeldet werden, obwohl er
 gespeichert wurde, nämlich dann, wenn ein anderer Thread in diesem Moment
 ``begin()`` auf derselben gemeinsam genutzten Verbindung aufruft.
 
-Es ist geplant, dass Sie in DBUtils 3.3 durch ``begin()`` immer eine eigene
-Verbindung erhalten.
+Es ist geplant, dass in DBUtils 3.3 eine gemeinsam genutzte Verbindung durch
+``begin()`` bis zu ihrer Rückgabe zu einer dedizierten Verbindung wird, so dass
+niemand sonst sie benutzen kann.
 
 
 Sitzungseinstellungen und Transaktionen
