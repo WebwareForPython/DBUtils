@@ -90,17 +90,18 @@ def test_stress(monkeypatch, maxshared, maxconnections, reset, seed):
 
     monkeypatch.setattr(SharedDBConnection, 'share', checked_share)
 
-    class PoolLock(steady_db.SafeLock):
+    class PoolLock(pooled_db.PoolLock):
         """Lock that checks whether a deadlock is possible."""
 
-        def acquire(self, *args, **kwargs):
+        def acquire(self, blocking=True):
             # the state of a connection can be locked while the pool is locked,
             # so this must never happen in the reverse order
-            if steady_db._thread_state.locks and not self._is_owned():
+            if (blocking and steady_db._thread_state.locks
+                    and not self._is_owned()):
                 problems.append("wrong order of locks")
-            return super().acquire(*args, **kwargs)
+            return super().acquire(blocking)
 
-    monkeypatch.setattr(pooled_db, 'SafeLock', PoolLock)
+    monkeypatch.setattr(pooled_db, 'PoolLock', PoolLock)
 
     database = SlowDatabase(seed)
     pool = PooledDB(

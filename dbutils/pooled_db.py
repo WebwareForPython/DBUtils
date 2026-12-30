@@ -153,6 +153,7 @@ Copyright, credits and license:
 Licensed under the MIT license.
 """
 
+from collections import deque
 from contextlib import suppress
 from functools import total_ordering
 from threading import Condition
@@ -188,6 +189,52 @@ class TooManyConnectionsError(PooledDBError):
 # deprecated alias names for error classes
 InvalidConnection = InvalidConnectionError
 TooManyConnections = TooManyConnectionsError
+
+
+class PoolLock(SafeLock):
+    """A lock for a pool that is never waited for in finalizers.
+
+    A finalizer can be run while the current thread holds any other lock, for
+    instance in the database driver, that another thread is waiting for while
+    holding the lock of the pool.  In order to avoid such a deadlock, abandoned
+    connections are returned by the other thread when it releases the lock.
+    """
+
+    def __init__(self):
+        """Create the lock."""
+        super().__init__()
+        self._abandoned = deque()  # functions that return connections
+
+    def release(self):
+        """Release the lock and return abandoned connections."""
+        super().release()
+        if self._abandoned:
+            finalize(self._return_abandoned)
+
+    def return_later(self, function):
+        """Call a function returning a connection as soon as possible."""
+        self._abandoned.append(function)
+        finalize(self._return_abandoned)
+
+    def _return_abandoned(self):
+        # If the lock is held by another thread, then that thread will do this,
+        # since it checks for abandoned connections after releasing the lock.
+        while self._abandoned and self.acquire(blocking=False):
+            try:
+                with suppress(Exception):
+                    self._abandoned.popleft()()
+            finally:
+                super().release()
+
+    def _release_save(self):
+        state = super()._release_save()
+        try:
+            # this thread will be notified, since it is already registered
+            self._return_abandoned()
+        except BaseException:  # interrupted, so it will not wait
+            self._acquire_restore(state)
+            raise
+        return state
 
 
 class PooledDB:
@@ -310,7 +357,8 @@ class PooledDB:
         else:
             self._maxconnections = 0
         self._idle_cache = []  # the actual pool of idle connections
-        self._lock = Condition(SafeLock())
+        self._pool_lock = PoolLock()
+        self._lock = Condition(self._pool_lock)
         self._connections = 0
         self._waiting = 0  # number of threads waiting for a transaction
         self._finalized = False
@@ -348,11 +396,12 @@ class PooledDB:
                         except IndexError:  # else get a fresh connection
                             con = self.steady_connection()
                         else:
-                            con._pooled = False  # not needed when shared
+                            con._pooled = False  # in case of an error
                             con._ping_check()  # check this connection
                         # the connection must not keep the pool alive
                         con._shareable_again = WeakMethod(
                             self._transaction_ended)
+                        con._pooled = True
                         con = SharedDBConnection(con)
                         self._connections += 1
                         break
@@ -526,8 +575,9 @@ class PooledDedicatedDBConnection:
     def __del__(self):
         """Delete the pooled connection."""
         # builtins (including Exceptions) might not exist anymore
-        try:  # noqa: SIM105
-            finalize(self.close)
+        try:
+            if self._con:
+                self._pool._pool_lock.return_later(self.close)
         except:  # noqa: E722, S110
             pass
 
@@ -675,8 +725,9 @@ class PooledSharedDBConnection:
     def __del__(self):
         """Delete the pooled connection."""
         # builtins (including Exceptions) might not exist anymore
-        try:  # noqa: SIM105
-            finalize(self.close)
+        try:
+            if self._con:
+                self._pool._pool_lock.return_later(self.close)
         except:  # noqa: E722, S110
             pass
 

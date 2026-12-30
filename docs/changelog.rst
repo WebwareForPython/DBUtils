@@ -40,6 +40,8 @@ Bugfixes:
 * Fixed ``PooledDB`` giving the same connection to several users when the garbage
   collection returned another connection at the same time, and connections being
   closed by the garbage collection although they had just been returned.
+* Fixed a possible deadlock when the garbage collection returned a connection to
+  a ``PooledDB`` while the database driver was holding a lock.
 * Cursors that have been created before a connection was replaced now use the
   new connection.
 

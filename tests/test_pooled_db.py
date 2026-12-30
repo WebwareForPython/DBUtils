@@ -21,6 +21,7 @@ from dbutils.pooled_db import (
     InvalidConnectionError,
     NotSupportedError,
     PooledDB,
+    PoolLock,
     SharedDBConnection,
     TooManyConnectionsError,
 )
@@ -2624,6 +2625,90 @@ def test_finalizer_while_state_is_locked():
         assert pool._connections == 2
     assert pool._connections == 0
     assert len(pool._idle_cache) == 2
+
+
+@pytest.mark.parametrize("shareable", [True, False])
+@pytest.mark.parametrize("waiting", [True, False])
+def test_finalizer_does_not_wait_for_pool(shareable, waiting):
+    """Check that a finalizer cannot wait for a thread that waits for it."""
+    pool = PooledDB(
+        mock_row_db.Database(), maxshared=1, maxconnections=2, blocking=True)
+    db = pool.connection(shareable)
+    other = pool.dedicated_connection()
+    is_locked, may_continue = Event(), Event()
+    got = []
+
+    def use_pool():
+        with pool._lock:
+            is_locked.set()
+            # simulate waiting for a lock that the other thread is holding
+            assert may_continue.wait(5)
+            if waiting:
+                got.append(pool.dedicated_connection())
+
+    thread = Thread(target=use_pool, daemon=True)
+    thread.start()
+    assert is_locked.wait(5)
+    del db  # must not wait for the pool
+    assert pool._connections == 2
+    may_continue.set()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert len(got) == waiting
+    assert pool._connections == 1 + waiting
+    other.close()
+
+
+def test_errors_when_returning_abandoned_connections():
+    """Check that all connections are returned in spite of an error."""
+    lock = PoolLock()
+    returned = []
+    with lock:
+        lock.return_later(fail_with(ValueError))
+        lock.return_later(lambda: returned.append(True))
+        assert not returned
+        steady_db._thread_state.finalizers.clear()  # let the lock do this
+    assert returned == [True]
+    assert not lock._is_owned()
+    assert steady_db._thread_state.locks == 0
+
+
+def test_interrupted_when_returning_abandoned_connections():
+    """Check that the lock is still held after an interrupt when waiting."""
+    lock = PoolLock()
+    with lock:
+        lock.return_later(fail_with(KeyboardInterrupt))
+        steady_db._thread_state.finalizers.clear()  # do this only at the end
+        with pytest.raises(KeyboardInterrupt):
+            lock._release_save()
+        assert lock._is_owned()
+        assert steady_db._thread_state.locks == 1
+    assert not lock._is_owned()
+    assert steady_db._thread_state.locks == 0
+
+
+def test_collect_shared_connection_after_closing_pool():
+    """Check that no closed connection gets into the pool."""
+
+    class Holder:
+        pass
+
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1, ping=0)
+    holder = Holder()
+    holder.con, holder.itself = pool.connection(), holder
+    pool.close()
+    holder.con.cursor()  # opens the connection again
+    con = holder.con._con._con
+    gc.disable()
+    try:
+        del holder
+        gc.collect()
+    finally:
+        gc.enable()
+    assert not con.closed
+    assert [idle._con for idle in pool._idle_cache] == [con]
+    pool.connection().cursor().execute('select')
 
 
 def test_finalizer_does_not_notify_pool():
