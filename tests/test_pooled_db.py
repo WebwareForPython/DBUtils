@@ -1788,6 +1788,10 @@ def test_not_shared_while_transaction_is_abandoned():
     failing.join(5)
     assert not failing.is_alive()
     assert len(errors) == 1
+    # the first thread is still expected to call rollback()
+    with pytest.raises(TooManyConnectionsError):
+        pool.connection()
+    first.rollback()
     third = pool.connection()
     third.cursor().execute('insert', 'third')
     third.commit()
@@ -2093,14 +2097,16 @@ def test_error_during_rollback_of_another_thread():
     pool.connection()
 
 
-def test_wake_up_when_failed_transaction_ends_after_other_rollback():
-    """Check that waiting threads are also woken up by a partial unshare."""
+@pytest.mark.parametrize("end", ["rollback", "commit", "close"])
+def test_wake_up_when_failed_transaction_ends_after_other_rollback(end):
+    """Check that no waiting thread is missed after an error."""
     database = mock_row_db.Database()
     pool = PooledDB(database, maxshared=1, maxconnections=1, blocking=True)
     is_waiting = signal_waiting(pool)
     first = pool.connection()
     second = pool.connection()
-    con = first._con._con
+    first_con = first._con
+    con = first_con._con
     rollback = con.rollback
     shared = []
     waiting = Thread(
@@ -2123,9 +2129,125 @@ def test_wake_up_when_failed_transaction_ends_after_other_rollback():
     with pytest.raises(database.OperationalError):
         cursor.execute('select')
     first.close()  # without calling rollback()
+    assert not shared
+    getattr(second, end)()
     waiting.join(5)
     assert not waiting.is_alive()
-    assert shared[0]._con is second._con
+    assert shared[0]._con is first_con
+
+
+@pytest.mark.parametrize("failing", ["execute", "cursor", "commit"])
+@pytest.mark.parametrize("available", [True, False])
+def test_not_shared_during_recovery_after_other_rollback(failing, available):
+    """Check that another thread cannot cancel the recovery from an error."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+
+    def rollback():
+        # simulate that this happens while the first thread is reconnecting
+        second.rollback()
+        with pytest.raises(TooManyConnectionsError):
+            pool.connection()
+        database.available = available
+
+    database.on_connect = rollback
+    fail_in_transaction(database, first, failing)
+    assert database.on_connect is None
+    database.available = True
+    # the first thread is still expected to call rollback()
+    with pytest.raises(TooManyConnectionsError):
+        pool.connection()
+    first.rollback()
+    pool.connection()
+
+
+@pytest.mark.parametrize("operation", ["execute", "cursor"])
+@pytest.mark.parametrize("available", [True, False])
+def test_no_recovery_when_transaction_was_ended_by_other_thread(
+        operation, available):
+    """Check that a late error does not affect another transaction."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    con = first._con._con
+    get_cursor = con.cursor
+    first.begin()
+    cursor = first.cursor()
+    third = []
+
+    def fail(*_args):
+        # simulate that this happens while the operation is still running
+        con.cursor = get_cursor
+        second.rollback()
+        third.append(pool.connection())
+        third[0].begin()
+        third[0].cursor().execute('insert', 'third')
+        database.available = available
+        raise database.OperationalError
+
+    if operation == 'execute':
+        cursor._cursor.execute = fail
+        with pytest.raises(database.OperationalError):
+            cursor.execute('select')
+    else:
+        con.cursor = fail
+        with pytest.raises(database.OperationalError):
+            first.cursor()
+    assert first._con._con is con
+    third[0].commit()
+    assert database.rows == ['third']
+
+
+def test_rollback_expected_when_transaction_was_ended_by_other_thread():
+    """Check that a late error also reserves the connection."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    first.begin()
+    cursor = first.cursor()
+
+    def fail(*_args):
+        second.rollback()
+        raise database.OperationalError
+
+    cursor._cursor.execute = fail
+    with pytest.raises(database.OperationalError):
+        cursor.execute('select')
+    with pytest.raises(TooManyConnectionsError):
+        pool.connection()
+    first.rollback()
+    pool.connection()
+
+
+def test_no_recovery_while_other_thread_is_only_committing():
+    """Check that a commit without begin() is not disturbed by an error."""
+    database = mock_row_db.Database()
+    pool = PooledDB(database, maxshared=1, maxconnections=1)
+    first = pool.connection()
+    second = pool.connection()
+    # an earlier transaction must not make a difference
+    first.begin()
+    first.commit()
+    con = first._con._con
+    cursor = second.cursor()
+    commit = con.commit
+
+    def fail_and_commit():
+        # simulate an error in the second thread during the commit
+        con.failing = ('select',)
+        with pytest.raises(database.OperationalError):
+            cursor.execute('select')
+        commit()
+
+    con.commit = fail_and_commit
+    first.cursor().execute('insert', 'first')
+    first.commit()
+    assert database.rows == ['first']
+    pool.connection()  # no rollback is expected here
 
 
 def test_not_shared_when_error_in_transaction_during_ping():

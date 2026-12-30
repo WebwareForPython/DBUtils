@@ -693,6 +693,10 @@ Sie bitte auch Folgendes:
   anderen Threads tun, ist dann Teil derselben Transaktion, und sie können diese
   auch abschließen oder zurückrollen. Verwenden Sie eine dedizierte Verbindung
   für Ihre Transaktionen, wenn dies ein Problem sein kann.
+* Ein Fehler kann auch dann verhindern, dass die Verbindung mit weiteren Threads
+  geteilt wird, wenn Sie nicht selbst ``begin()`` aufgerufen haben, sondern ein
+  anderer Thread auf derselben Verbindung in einer Transaktion war. Rufen Sie
+  daher auch nach einem solchen Fehler ``rollback()`` auf.
 
 
 Sitzungseinstellungen und Transaktionen

@@ -404,9 +404,9 @@ class PooledDB:
                 with suppress(ValueError):  # if pool has already been closed
                     self._shared_cache.remove(con)
             else:
-                # Others still use it, but it may be shareable again without
-                # any thread having been notified, namely if another thread has
-                # called rollback() before we ended a failed transaction.
+                # Others still use it.  Usually, waiting threads have already
+                # been notified if it can be shared again, but make sure that
+                # no thread is missed, since it would then wait forever.
                 self._lock.notify_all()
         if not shared:  # connection has become idle,
             self.cache(con.con)  # so add it to the idle cache

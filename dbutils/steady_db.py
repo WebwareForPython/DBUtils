@@ -607,17 +607,14 @@ class SteadyDBConnection:
         with self._transaction_lock:
             return self._transaction or self._unresolved
 
-    def _set_unresolved(self, unresolved=True):
-        """Set whether the application must still react to an error.
+    def _get_begun(self):
+        """Get the last transaction that was started if it is still open.
 
-        After an error in a transaction, the application will usually call
-        rollback(), even if we have already ended the transaction.  Therefore,
-        the connection must not be shared until then.  Otherwise, this could
-        roll back a transaction that another thread has started meanwhile.
-        This does not suspend the failover mechanism.
+        Returns 0 if there is no such transaction, particularly also if the
+        connection is only marked because another thread is ending one.
         """
         with self._transaction_lock:
-            self._unresolved = unresolved
+            return self._begun if self._begun > self._ended else 0
 
     def _start_change(self, con=None):
         """Mark the connection while a transaction is started or ended.
@@ -633,9 +630,18 @@ class SteadyDBConnection:
             self._transaction = True
             return self._begun
 
-    def _finish_ending(self, begun, has_ended=True):
-        """Update the mark after trying to end the given transaction."""
+    def _finish_ending(self, begun, has_ended=True, unresolved=False):
+        """Update the marks after trying to end the given transaction.
+
+        If unresolved is set, the application must still react to an error.
+        It will usually call rollback(), even if we have already ended the
+        transaction.  Therefore, the connection must not be shared until then.
+        Otherwise, this could roll back a transaction that another thread has
+        started meanwhile.  This does not suspend the failover mechanism.
+        """
         with self._transaction_lock:
+            if unresolved:
+                self._unresolved = True
             self._changing -= 1
             if has_ended:
                 self._ended = max(self._ended, begun)
@@ -663,18 +669,19 @@ class SteadyDBConnection:
         if self._broken:  # the transaction has already been lost
             if method == 'commit':
                 raise self._failure
-            self._set_unresolved(False)
+            with self._transaction_lock:
+                self._unresolved = False
             return
         begun = self._start_change()
-        has_ended = False
+        has_ended = unresolved = False
         old_con = self._con
         try:
-            self._set_unresolved(False)
+            with self._transaction_lock:
+                self._unresolved = False
             try:
                 getattr(old_con, method)()
             except self._failures as error:  # cannot end the transaction
-                if method == 'commit':
-                    self._set_unresolved()
+                unresolved = method == 'commit'  # expect a rollback
                 try:  # try to reopen the connection
                     con = self._create()
                 except Exception:
@@ -693,7 +700,7 @@ class SteadyDBConnection:
                 raise
             has_ended = True
         finally:
-            self._finish_ending(begun, has_ended)
+            self._finish_ending(begun, has_ended, unresolved)
 
     def _is_unsupported(self, error, method):
         """Check whether the error means that the method is not supported."""
@@ -750,6 +757,50 @@ class SteadyDBConnection:
         finally:
             self._finish_ending(begun, has_ended)
 
+    def _recover(self, old_con, begun, *args, **kwargs):
+        """Recover from an error in the given transaction.
+
+        The connection is replaced if this is possible, otherwise the
+        transaction is ended.  If another thread sharing the connection has
+        already ended it, then nothing is done, since the connection can now
+        be used in a transaction of yet another thread.
+
+        The connection stays marked while this is running, even if another
+        thread sharing it calls rollback() meanwhile, and it is also not shared
+        with further threads afterwards until the application has reacted.
+
+        Returns a new cursor and its connection, or None if not replaced.
+        """
+        with self._transaction_lock:
+            if begun <= self._ended:
+                if begun:  # the application can still call rollback()
+                    self._unresolved = True
+                return None
+            self._changing += 1
+        try:
+            try:  # try to reopen the connection
+                con = self._create()
+            except Exception:  # noqa: S110
+                pass
+            else:
+                try:  # and try to get a cursor
+                    cursor = con.cursor(*args, **kwargs)
+                except Exception:
+                    with suppress(Exception):
+                        con.close()
+                else:
+                    if self._replace(old_con, con, in_transaction=True):
+                        return cursor, con
+                    return None
+            self._abandon_transaction(old_con)
+            return None
+        finally:
+            with self._transaction_lock:
+                self._changing -= 1
+                self._unresolved = True
+                self._transaction = (
+                    self._changing > 0 or self._begun > self._ended)
+
     def ping(self, *args, **kwargs):
         """Ping connection."""
         return self._con.ping(*args, **kwargs)
@@ -764,7 +815,9 @@ class SteadyDBConnection:
         # The args and kwargs are not part of the standard,
         # but some database modules seem to use these.
         transaction = self._transaction
-        if not transaction:
+        if transaction:
+            begun = self._get_begun()
+        else:
             self._ping_check(2)
         overused = False
         old_con = self._con
@@ -781,7 +834,8 @@ class SteadyDBConnection:
             if not overused and not self._fatal_check(error):
                 raise
             if transaction:
-                self._set_unresolved()
+                self._recover(old_con, begun, *args, **kwargs)
+                raise
             try:  # try to reopen the connection
                 con = self._create()
             except Exception:  # noqa: S110
@@ -792,17 +846,13 @@ class SteadyDBConnection:
                 except Exception:  # noqa: S110
                     pass
                 else:
-                    replaced = self._replace(old_con, con, transaction)
-                    if transaction:
-                        raise error  # re-raise the original error again
-                    if not replaced:  # use the connection of another thread
+                    if not self._replace(old_con, con):
+                        # use the connection of another thread
                         con = self._con
                         cursor = con.cursor(*args, **kwargs)
                     return cursor, con
                 with suppress(Exception):
                     con.close()
-            if transaction:
-                self._abandon_transaction(old_con)
             raise error  # re-raise the original error again
         return cursor, old_con
 
@@ -955,11 +1005,14 @@ class SteadyDBCursor:
         def tough_method(*args, **kwargs):
             con = self._con
             transaction = con._transaction
-            if not transaction:
+            if transaction:
+                begun = con._get_begun()
+                if self._cursor_con is not con._con:
+                    # it was replaced before the transaction started
+                    self._set_cursor(
+                        *con._cursor(*self._args, **self._kwargs))
+            else:
                 self._check_con()
-            elif self._cursor_con is not con._con:
-                # the connection was replaced before the transaction started
-                self._set_cursor(*con._cursor(*self._args, **self._kwargs))
             old_con = self._cursor_con
             overused = False
             try:
@@ -977,25 +1030,28 @@ class SteadyDBCursor:
                         self._no_failover or not con._fatal_check(error)):
                     raise
                 if transaction:
-                    con._set_unresolved()
+                    recovered = con._recover(
+                        old_con, begun, *self._args, **self._kwargs)
+                    if recovered:
+                        self._set_cursor(*recovered)
+                    raise
+                try:
+                    cursor2, old_con = con._cursor(
+                        *self._args, **self._kwargs)  # open new cursor
+                except Exception:  # noqa: S110
+                    pass
                 else:
-                    try:
-                        cursor2, old_con = con._cursor(
-                            *self._args, **self._kwargs)  # open new cursor
+                    try:  # and try one more time to execute
+                        result = self._execute(
+                            cursor2, name, args, kwargs)
                     except Exception:  # noqa: S110
                         pass
                     else:
-                        try:  # and try one more time to execute
-                            result = self._execute(
-                                cursor2, name, args, kwargs)
-                        except Exception:  # noqa: S110
-                            pass
-                        else:
-                            self._set_cursor(cursor2, old_con)
-                            con._usage += 1
-                            return result
-                        with suppress(Exception):
-                            cursor2.close()
+                        self._set_cursor(cursor2, old_con)
+                        con._usage += 1
+                        return result
+                    with suppress(Exception):
+                        cursor2.close()
                 try:  # try to reopen the connection
                     con2 = con._create()
                 except Exception:  # noqa: S110
@@ -1004,18 +1060,13 @@ class SteadyDBCursor:
                     try:
                         # do not execute anything on the new connection if we
                         # already know that it cannot be used afterwards
-                        if not transaction and not con._is_replaceable(
-                                old_con):
+                        if not con._is_replaceable(old_con):
                             raise error
                         cursor2 = con2.cursor(
                             *self._args, **self._kwargs)  # open new cursor
                     except Exception:  # noqa: S110
                         pass
                     else:
-                        if transaction:
-                            if con._replace(old_con, con2, transaction):
-                                self._set_cursor(cursor2, con2)
-                            raise error  # raise the original error again
                         error2 = None
                         try:  # try one more time to execute
                             # if the following call hangs,
@@ -1047,8 +1098,6 @@ class SteadyDBCursor:
                             cursor2.close()
                     with suppress(Exception):
                         con2.close()
-                if transaction:
-                    con._abandon_transaction(old_con)
                 raise error  # re-raise the original error again
             else:
                 con._usage += 1

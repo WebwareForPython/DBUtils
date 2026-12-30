@@ -634,6 +634,9 @@ If you are using shared connections (``maxshared``), also note the following:
   ``begin()``, they continue to share it. What the other threads do is then
   part of the same transaction, and they can also commit it or roll it back.
   Use a dedicated connection for your transactions if this can be a problem.
+* An error can also keep the connection from being shared if you have not called
+  ``begin()`` yourself, but another thread was in a transaction on the same
+  connection. Therefore, call ``rollback()`` after such an error as well.
 
 
 Session settings and transactions

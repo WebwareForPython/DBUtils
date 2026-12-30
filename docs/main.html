@@ -590,6 +590,9 @@ there are too many connections.</p></li>
 <span class="docutils literal">begin()</span>, they continue to share it. What the other threads do is then
 part of the same transaction, and they can also commit it or roll it back.
 Use a dedicated connection for your transactions if this can be a problem.</p></li>
+<li><p>An error can also keep the connection from being shared if you have not called
+<span class="docutils literal">begin()</span> yourself, but another thread was in a transaction on the same
+connection. Therefore, call <span class="docutils literal">rollback()</span> after such an error as well.</p></li>
 </ul>
 </section>
 <section id="session-settings-and-transactions">

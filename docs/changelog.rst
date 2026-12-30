@@ -31,8 +31,9 @@ Bugfixes:
 * If a pending transaction cannot be rolled back, ``PooledDB`` and
   ``PersistentDB`` now close the connection and open a new one when needed,
   instead of using the same connection again.
-* Fixed ``PooledDB`` sharing a connection with other threads while it was being
-  rolled back because a statement had failed and reconnecting was not possible.
+* Fixed ``PooledDB`` with shared connections losing the changes of a new
+  transaction while another thread was still handling an error in a previous
+  transaction on the same connection.
 * Threads waiting for a shared connection of a ``PooledDB`` are now woken up
   when another thread calls ``commit()`` or ``rollback()`` on it, even if that
   thread keeps the connection open.

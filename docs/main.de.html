@@ -649,6 +649,10 @@ warten oder erhalten einen Fehler, weil es zu viele Verbindungen gibt.</p></li>
 anderen Threads tun, ist dann Teil derselben Transaktion, und sie können diese
 auch abschließen oder zurückrollen. Verwenden Sie eine dedizierte Verbindung
 für Ihre Transaktionen, wenn dies ein Problem sein kann.</p></li>
+<li><p>Ein Fehler kann auch dann verhindern, dass die Verbindung mit weiteren Threads
+geteilt wird, wenn Sie nicht selbst <span class="docutils literal">begin()</span> aufgerufen haben, sondern ein
+anderer Thread auf derselben Verbindung in einer Transaktion war. Rufen Sie
+daher auch nach einem solchen Fehler <span class="docutils literal">rollback()</span> auf.</p></li>
 </ul>
 </section>
 <section id="sitzungseinstellungen-und-transaktionen">
