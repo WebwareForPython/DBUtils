@@ -8,6 +8,8 @@ preemptions is limited, i.e. how often a thread is interrupted although it
 could continue, since the number of possible orders grows exponentially.
 
 Optionally, threads can also be switched before every line of some modules.
+This does not work reliably with free-threaded Python, since threads can then
+lose the function that is used for tracing.
 """
 
 import gc
@@ -92,6 +94,7 @@ class Scheduler:
         self.running = None
         self.steps = []  # tuples (possible threads, last thread, next thread)
         self.aborted = False
+        self.is_repeatable = True
         self.all_done = Lock()
 
     def run(self, functions):
@@ -107,6 +110,8 @@ class Scheduler:
                 worker.thread.join(60)
         finally:
             Scheduler.current = None
+        if not self.is_repeatable:
+            raise RuntimeError("The order cannot be repeated.")
         return [worker.error for worker in self.workers if worker.error]
 
     def switch(self):
@@ -118,21 +123,18 @@ class Scheduler:
                     if worker.can_run()]
         if not possible:
             self.running = None
-            if not all(worker.finished for worker in self.workers):
-                self.aborted = True
-                for worker in self.workers:
-                    if not worker.finished and worker is not (
-                            None if last is None else self.workers[last]):
-                        worker.may_run.release()
-            self.all_done.release()
-            if self.aborted and not self.workers[last].finished:
-                raise Aborted
+            if all(worker.finished for worker in self.workers):
+                self.all_done.release()
+            else:
+                self.abort(last)
             return
         step = len(self.steps)
         if step < len(self.order):
             number = self.order[step]
             if number not in possible:
-                raise RuntimeError("The order cannot be repeated.")
+                self.is_repeatable = False
+                self.abort(last)
+                return
         elif last in possible:
             number = last
         else:
@@ -148,6 +150,17 @@ class Scheduler:
                 worker.may_run.acquire()
                 if self.aborted:
                     raise Aborted
+
+    def abort(self, last):
+        """Stop all threads, called by the thread with the given number."""
+        self.aborted = True
+        last_worker = None if last is None else self.workers[last]
+        for worker in self.workers:
+            if not worker.finished and worker is not last_worker:
+                worker.may_run.release()
+        self.all_done.release()
+        if last_worker and not last_worker.finished:
+            raise Aborted
 
     def wait_until(self, condition):
         """Let other threads run until the given condition is fulfilled."""
