@@ -441,7 +441,7 @@ def test_replaced_connection_is_not_marked():
 
     def replace_and_fail():
         # simulate that another thread replaces the connection
-        db._replace(database.connect())
+        db._replace(db._con, database.connect(), in_transaction=True)
         raise database.ProgrammingError
 
     db._con.commit = replace_and_fail

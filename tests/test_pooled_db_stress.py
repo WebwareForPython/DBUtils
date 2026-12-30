@@ -88,7 +88,8 @@ def test_stress(monkeypatch, maxshared, maxconnections, reset, seed):
     database = SlowDatabase(seed)
     pool = PooledDB(
         database, maxshared=maxshared,
-        maxconnections=maxconnections, blocking=True, reset=reset)
+        maxconnections=maxconnections, blocking=True, reset=reset,
+        maxusage=5 if seed else None)
 
     def work(random):
         for _ in range(NUM_ROUNDS):

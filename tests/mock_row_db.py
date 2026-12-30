@@ -51,8 +51,12 @@ class Database:
     def __init__(self):
         self.rows = []
         self.available = True
+        self.on_connect = None  # function called for the next connection only
 
     def connect(self):
+        on_connect, self.on_connect = self.on_connect, None
+        if on_connect:
+            on_connect()
         if not self.available:
             raise OperationalError
         return Connection(self)
@@ -64,6 +68,7 @@ class Connection:
         self.database = database
         self.pending = []
         self.closed = False
+        self.failing = ()  # operations that fail on this connection
 
     def check(self):
         if self.closed:
@@ -94,6 +99,8 @@ class Cursor:
 
     def execute(self, operation, row=None):
         self.con.check()
+        if operation in self.con.failing:
+            raise OperationalError
         if operation == 'insert':
             self.con.pending.append(row)
         elif operation != 'select':

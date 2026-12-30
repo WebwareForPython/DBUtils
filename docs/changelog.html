@@ -28,6 +28,8 @@ You should call <span class="docutils literal">rollback()</span> or close the co
 Until then, the connection is not shared and not reopened transparently.</p></li>
 <li><p>Fixed <span class="docutils literal">PooledDB</span> sharing a connection if another thread started a
 transaction on it while it was checked with a ping.</p></li>
+<li><p>Fixed <span class="docutils literal">PooledDB</span> with shared connections losing a transaction when another
+thread reopened the connection at the same time.</p></li>
 <li><p>If a pending transaction cannot be rolled back, <span class="docutils literal">PooledDB</span> and
 <span class="docutils literal">PersistentDB</span> now close the connection and open a new one when needed,
 instead of using the same connection again.</p></li>

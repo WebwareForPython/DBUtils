@@ -20,6 +20,8 @@ Bugfixes:
   Until then, the connection is not shared and not reopened transparently.
 * Fixed ``PooledDB`` sharing a connection if another thread started a
   transaction on it while it was checked with a ping.
+* Fixed ``PooledDB`` with shared connections losing a transaction when another
+  thread reopened the connection at the same time.
 * If a pending transaction cannot be rolled back, ``PooledDB`` and
   ``PersistentDB`` now close the connection and open a new one when needed,
   instead of using the same connection again.
