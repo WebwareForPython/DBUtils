@@ -12,7 +12,7 @@ Optionally, threads can also be switched before every line of some modules.
 
 import gc
 import sys
-from threading import Lock, Thread
+from threading import Lock, Thread, get_ident
 
 
 class Aborted(BaseException):
@@ -47,6 +47,8 @@ class Worker:
             self.error = error
         finally:
             sys.settrace(None)
+            # objects must not be finalized after the next thread has started
+            self.function = None
             self.finished = True
             self.scheduler.switch()
 
@@ -61,6 +63,10 @@ class Worker:
         if event == 'line':
             self.scheduler.switch()
         return self.trace_line
+
+    def is_current(self):
+        """Check whether this is called in the thread of this worker."""
+        return self.thread.ident == get_ident()
 
     def can_run(self):
         """Check whether the thread can continue."""
@@ -151,16 +157,26 @@ class Scheduler:
             worker.condition = None
 
 
+def get_scheduler():
+    """Get the scheduler if the current thread is controlled by it."""
+    scheduler = Scheduler.current
+    if scheduler:
+        number = scheduler.running
+        if number is not None and scheduler.workers[number].is_current():
+            return scheduler
+    return None
+
+
 def switch():
     """Allow switching to another thread at this point."""
-    scheduler = Scheduler.current
-    if scheduler and scheduler.running is not None:
+    scheduler = get_scheduler()
+    if scheduler:
         scheduler.switch()
 
 
 def wait_until(condition):
     """Let other threads run until the given condition is fulfilled."""
-    scheduler = Scheduler.current
+    scheduler = get_scheduler()
     if scheduler and not scheduler.aborted and not condition():
         scheduler.wait_until(condition)
 
@@ -177,7 +193,7 @@ class SwitchingCondition:
     @staticmethod
     def get_thread():
         """Get the number of the current thread."""
-        scheduler = Scheduler.current
+        scheduler = get_scheduler()
         return scheduler.running if scheduler else None
 
     def acquire(self):
