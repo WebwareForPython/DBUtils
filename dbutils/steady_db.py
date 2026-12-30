@@ -91,7 +91,7 @@ Licensed under the MIT license.
 
 import sys
 from contextlib import contextmanager, suppress
-from threading import Lock
+from threading import RLock, local
 
 from . import __version__
 
@@ -130,6 +130,49 @@ def _sql_pinger(sql):
                 cursor.close()
 
     return pinger
+
+
+class _ThreadState(local):
+    """State of the current thread, needed for finalizers."""
+
+    def __init__(self):
+        self.locks = 0  # number of state locks held by this thread
+        self.finalizers = []  # must be called when they are released
+
+
+_thread_state = _ThreadState()
+
+
+class _StateLock:
+    """A lock protecting the state of a connection.
+
+    While it is held, no other locks must be acquired, since this could result
+    in a deadlock.  But the garbage collector can run finalizers at any time,
+    so these are postponed until the lock has been released.
+    """
+
+    def __init__(self):
+        self._lock = RLock()
+
+    def __enter__(self):
+        _thread_state.locks += 1
+        self._lock.acquire()
+
+    def __exit__(self, *_exc):
+        self._lock.release()
+        _thread_state.locks -= 1
+        if not _thread_state.locks:
+            while _thread_state.finalizers:
+                with suppress(Exception):
+                    _thread_state.finalizers.pop()()
+
+
+def finalize(function):
+    """Call a function in a finalizer as soon as this is safely possible."""
+    if _thread_state.locks:
+        _thread_state.finalizers.append(function)
+    else:
+        function()
 
 
 def connect(
@@ -203,13 +246,19 @@ class SteadyDBConnection:
         self._closed = True
         # state of the transaction, needed by the finalizer as well
         self._transaction = False  # whether in a transaction (or ending it)
-        self._transaction_lock = Lock()  # protects this state
+        self._transaction_lock = _StateLock()  # protects this state
+        self._ending_lock = RLock()  # only one thread can end a transaction
         self._begun = 0  # number of transactions that have been started
         self._ended = 0  # the last of these that has been ended
         self._changing = 0  # number of threads starting or ending one now
         self._broken = False  # whether it had to be closed after an error
-        # whether a rollback can still follow after an error in a transaction
-        self._unresolved = False
+        # The following is only used for shared connections in a PooledDB:
+        self._users = set()  # users that have not ended their transaction yet
+        self._active = set()  # those that have not got an error in it
+        self._lost = set()  # those that lost it without having been told
+        # weak reference to a function that must be called when the connection
+        # may have become shareable again
+        self._shareable_again = None
         # proper initialization of the connection
         try:
             self._creator = creator.connect
@@ -401,6 +450,7 @@ class SteadyDBConnection:
         self._usage = 0
         self._ended = self._begun
         self._transaction = self._changing > 0
+        self._lost.update(self._active)
 
     def _replace(self, old_con, con, begun=None):
         """Replace the old database connection with the given new one.
@@ -408,17 +458,21 @@ class SteadyDBConnection:
         Other threads can share this connection and may already have replaced
         the old one.  In this case, their connection must be kept, since it can
         already be in use.  The old connection must also be kept if it is in
-        a transaction, unless this is the given one that has failed.
+        a transaction, unless this is the given one that has failed or the
+        connection had to be closed, so that the transaction is lost anyway.
 
         Returns whether the connection has been replaced.  If this is not the
         case, then the new connection has been closed.
         """
         with self._transaction_lock:
             replace = self._con is old_con and (
-                not self._transaction if begun is None
-                else self._begun == begun)
+                self._broken or (
+                    not self._transaction if begun is None
+                    else self._begun == begun))
             if replace:
                 self._set_con(con)
+        if replace:
+            self._notify_pool()
         with suppress(Exception):
             (old_con if replace else con).close()
         return replace
@@ -456,6 +510,15 @@ class SteadyDBConnection:
                 self._transaction = self._changing > 0
                 self._closed = True
                 self._broken = self._broken or broken
+        self._notify_pool()
+
+    def _discard(self):
+        """Close the connection and do not use it again without reopening."""
+        self.close()
+        with self._transaction_lock:
+            # another thread can have reopened the connection in the meantime
+            if self._closed:
+                self._broken = True
 
     def _reset(self, force=False):
         """Reset a tough connection.
@@ -468,8 +531,6 @@ class SteadyDBConnection:
                 self.rollback()
         if self._transaction:
             self._close(broken=True)
-        with self._transaction_lock:
-            self._unresolved = False  # nobody uses the connection any more
 
     def _ping_check(self, ping=1, reconnect=True):
         """Check whether the connection is still alive.
@@ -575,15 +636,25 @@ class SteadyDBConnection:
         If the underlying driver supports this method, it will be called
         with the given parameters (e.g. for distributed transactions).
         """
+        self._begin(None, args, kwargs)
+
+    def _begin(self, user, args, kwargs):
+        """Begin a transaction for the given user of a shared connection."""
         old_con = self._con
         if self._broken:
             self._replace(old_con, self._create())
         # The connection stays marked while the transaction is being started,
         # even if another thread sharing it ends a transaction meanwhile.
-        self._start_change()
+        with self._transaction_lock:
+            self._start_change()
+            if user is not None:
+                self._users.add(user)
+                self._active.add(user)
+                self._lost.discard(user)
+            con = self._con
         try:
             try:
-                begin = self._con.begin
+                begin = con.begin
             except AttributeError:
                 pass
             else:
@@ -597,15 +668,62 @@ class SteadyDBConnection:
     def _is_reserved(self):
         """Check whether the connection must not be shared with other threads.
 
-        This is the case while it is in a transaction, and also after an error
-        in a transaction until the application has reacted to it.
+        This is the case while it is in a transaction, but also as long as any
+        user has not ended their own transaction yet.  The transaction can have
+        been ended before, because of an error or by another user sharing the
+        connection.  But the user will still call commit() or rollback(), and
+        this must not affect a transaction that somebody else has started.
 
         Contrary to only reading the marks, this guarantees that everything
         done by the current thread before is visible to a thread that changes
         the marks afterwards, even if Python is running without the GIL.
         """
         with self._transaction_lock:
-            return self._transaction or self._unresolved
+            return self._transaction or bool(self._users)
+
+    def _add_user(self, user):
+        """Reserve the connection for a user with a transaction."""
+        with self._transaction_lock:
+            self._users.add(user)
+
+    def _remove_user(self, user):
+        """Remove a user that has ended their transaction."""
+        with self._transaction_lock:
+            for users in (self._users, self._active, self._lost):
+                users.discard(user)
+        self._notify_pool()
+
+    def _leave(self, user):
+        """Remove a user that does not use the connection any more."""
+        with self._transaction_lock:
+            if user in self._active and self._begun == self._ended:
+                # The transaction of this user has been ended by others, but
+                # there can still be changes that have been made after that.
+                self._begun += 1
+                self._transaction = True
+        self._remove_user(user)
+
+    def _set_informed(self, user):
+        """Note that a user got an error in their transaction.
+
+        All others who had a transaction on the same connection do not know
+        that it has been lost, so they will get an error when they commit it.
+        """
+        with self._transaction_lock:
+            self._active.discard(user)
+            self._lost.discard(user)
+
+    def _notify_pool(self):
+        """Tell the pool that the connection may have become shareable.
+
+        This must be called after everything that can end the reservation,
+        but not while holding the lock, since the pool uses its own lock.
+        """
+        get_function = self._shareable_again
+        if get_function:
+            function = get_function()
+            if function:  # the pool still exists
+                function()
 
     def _get_begun(self):
         """Get the last transaction that was started if it is still open.
@@ -632,18 +750,15 @@ class SteadyDBConnection:
             self._transaction = True
             return self._begun
 
-    def _finish_ending(self, begun, has_ended=True, unresolved=False):
-        """Update the marks after trying to end the given transaction.
+    def _finish_ending(self, begun, has_ended=True, rolled_back=None):
+        """Update the mark after trying to end the given transaction.
 
-        If unresolved is set, the application must still react to an error.
-        It will usually call rollback(), even if we have already ended the
-        transaction.  Therefore, the connection must not be shared until then.
-        Otherwise, this could roll back a transaction that another thread has
-        started meanwhile.  This does not suspend the failover mechanism.
+        The connection must be passed if it has been rolled back.
         """
         with self._transaction_lock:
-            if unresolved:
-                self._unresolved = True
+            if rolled_back is not None and self._con is rolled_back:
+                # this also affects all others who are sharing the connection
+                self._lost.update(self._active)
             self._changing -= 1
             if has_ended:
                 self._ended = max(self._ended, begun)
@@ -652,8 +767,9 @@ class SteadyDBConnection:
                 self._begun += 1
             self._transaction = (
                 self._changing > 0 or self._begun > self._ended)
+        self._notify_pool()
 
-    def _end_transaction(self, method):
+    def _end_transaction(self, method, user=None):
         """End a transaction with the given method of the connection.
 
         The connection stays marked as being in a transaction until the
@@ -667,23 +783,40 @@ class SteadyDBConnection:
 
         If another thread that already shares the connection calls begin()
         in the meantime, then the connection stays marked afterwards as well.
+
+        If a user is given whose transaction has been lost because of others
+        who are sharing the connection, then a commit raises an error.
         """
+        # Otherwise, a commit could succeed after a rollback in another thread
+        # without noticing that there was nothing left to be committed.
+        with self._ending_lock:
+            self._end_transaction_now(method, user)
+
+    def _end_transaction_now(self, method, user):
+        """End a transaction while no other thread is doing the same."""
         if self._broken:  # the transaction has already been lost
             if method == 'commit':
                 raise self._failure
             with self._transaction_lock:
-                self._unresolved = False
+                # begin() can have been called just before it was closed
+                if self._broken:
+                    self._ended = self._begun
+                    self._transaction = self._changing > 0
+            self._notify_pool()
             return
-        begun = self._start_change()
-        has_ended = unresolved = False
-        old_con = self._con
+        with self._transaction_lock:
+            if method == 'commit' and user in self._lost:
+                raise self._failure(
+                    "The transaction was lost because of another user"
+                    " of the shared connection.")
+            begun = self._start_change()
+            old_con = self._con
+        has_ended = False
+        rolled_back = None
         try:
-            with self._transaction_lock:
-                self._unresolved = False
             try:
                 getattr(old_con, method)()
             except self._failures as error:  # cannot end the transaction
-                unresolved = method == 'commit'  # expect a rollback
                 try:  # try to reopen the connection
                     con = self._create()
                 except Exception:
@@ -701,8 +834,11 @@ class SteadyDBConnection:
                     or self._con is not old_con)
                 raise
             has_ended = True
+            if method != 'commit':
+                rolled_back = old_con
         finally:
-            self._finish_ending(begun, has_ended, unresolved)
+            self._finish_ending(begun, has_ended, rolled_back)
+            self._set_informed(user)
 
     def _is_unsupported(self, error, method):
         """Check whether the error means that the method is not supported."""
@@ -747,17 +883,18 @@ class SteadyDBConnection:
         Nothing must be done if another thread has already replaced it or
         has started another transaction on it.
         """
-        if self._start_change(con, begun) is None:
-            return
-        has_ended = False
-        try:
+        with self._ending_lock:
+            if self._start_change(con, begun) is None:
+                return
+            has_ended = False
             try:
-                con.rollback()
-            except Exception:
-                self._close(con, broken=True)
-            has_ended = True
-        finally:
-            self._finish_ending(begun, has_ended)
+                try:
+                    con.rollback()
+                except Exception:
+                    self._close(con, broken=True)
+                has_ended = True
+            finally:
+                self._finish_ending(begun, has_ended, con)
 
     def _recover(self, old_con, begun, args, kwargs):
         """Recover from an error in the given transaction.
@@ -769,15 +906,12 @@ class SteadyDBConnection:
         since reconnecting can take some time.
 
         The connection stays marked while this is running, even if another
-        thread sharing it calls rollback() meanwhile, and it is also not shared
-        with further threads afterwards until the application has reacted.
+        thread sharing it calls rollback() meanwhile.
 
         Returns a new cursor and its connection, or None if not replaced.
         """
         with self._transaction_lock:
             if begun <= self._ended:
-                if begun:  # the application can still call rollback()
-                    self._unresolved = True
                 return None
             self._changing += 1
         try:
@@ -800,9 +934,9 @@ class SteadyDBConnection:
         finally:
             with self._transaction_lock:
                 self._changing -= 1
-                self._unresolved = True
                 self._transaction = (
                     self._changing > 0 or self._begun > self._ended)
+            self._notify_pool()
 
     def ping(self, *args, **kwargs):
         """Ping connection."""
@@ -826,7 +960,7 @@ class SteadyDBConnection:
         old_con = self._con
         try:
             # check whether the connection has been used too often or is broken
-            if not transaction and (self._broken or (
+            if self._broken or (not transaction and (
                     self._maxusage and self._usage >= self._maxusage)):
                 overused = True
                 raise self._failure
@@ -866,7 +1000,8 @@ class SteadyDBConnection:
     def __del__(self):
         """Delete the steady connection."""
         # builtins (including Exceptions) might not exist anymore
-        try:  # noqa: SIM105
+        try:
+            self._shareable_again = None  # not in the pool any more
             self._close()  # make sure the connection is closed
         except:  # noqa: E722, S110
             pass
@@ -881,6 +1016,7 @@ class SteadyDBCursor:
         self._cursor = None
         self._cursor_con = None  # the database connection of the cursor
         self._closed = True
+        self._user = None  # the user of a shared connection
         # nesting level of no_failover() contexts
         self._no_failover = 0
         # proper initialization of the cursor
@@ -1020,8 +1156,9 @@ class SteadyDBCursor:
             overused = False
             try:
                 # check whether the connection has been used too often
-                if (con._maxusage and con._usage >= con._maxusage
-                        and not transaction):
+                # or had to be closed since the transaction was started
+                if con._broken or (not transaction and (
+                        con._maxusage and con._usage >= con._maxusage)):
                     overused = True
                     raise con._failure
                 # try to execute
@@ -1037,6 +1174,7 @@ class SteadyDBCursor:
                         old_con, begun, self._args, self._kwargs)
                     if recovered:
                         self._set_cursor(*recovered)
+                    con._set_informed(self._user)
                     raise
                 try:
                     cursor2, old_con = con._cursor(

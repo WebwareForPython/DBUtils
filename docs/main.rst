@@ -615,28 +615,44 @@ have stored the changes, and the ``rollback()`` cannot undo this any more.
 Before you repeat such a transaction, check whether the changes have been
 stored, or make sure that repeating it does no harm.
 
-Do not just continue after an error in a transaction. The following statements could be
-executed on a new connection, so that only the last part of your transaction
-would be stored by the next ``commit()``.
+Do not just continue after an error in a transaction. The following statements
+could be executed on a new connection, so that only the last part of your
+transaction would be stored by the next ``commit()``.
 
 Note that using the connection as a context manager does not start or commit
 a transaction when you get the connection from ``PooledDB``. It only returns
 the connection to the pool at the end.
 
-If you are using shared connections (``maxshared``), also note the following:
+Transactions on shared connections
+----------------------------------
+When you call ``begin()`` on a shared connection (``maxshared``), ``PooledDB``
+does not share it with further users until everybody who has started a
+transaction on it has called ``commit()`` or ``rollback()`` or has returned the
+connection. If you forget this, other threads may have to wait or get an error
+because there are too many connections.
 
-* After an error in a transaction, ``PooledDB`` does not share the connection
-  with further threads until ``rollback()`` or ``commit()`` has been called
-  or the connection has been returned to the pool by all threads using it.
-  If you forget this, other threads may have to wait or get an error because
-  there are too many connections.
-* If several threads are already sharing a connection when one of them calls
-  ``begin()``, they continue to share it. What the other threads do is then
-  part of the same transaction, and they can also commit it or roll it back.
-  Use a dedicated connection for your transactions if this can be a problem.
-* An error can also keep the connection from being shared if you have not called
-  ``begin()`` yourself, but another thread was in a transaction on the same
-  connection. Therefore, call ``rollback()`` after such an error as well.
+.. warning::
+    However, if others are *already* sharing the connection when you call
+    ``begin()``, they continue to share it. What they do is then part of the
+    same transaction, and the first ``commit()`` or ``rollback()`` of any of
+    them ends it for everybody. Particularly, others can commit changes that
+    you want to roll back.
+
+    Therefore, always use dedicated connections for transactions if other
+    threads can use shared connections at the same time::
+
+      db = pool.dedicated_connection()
+
+If your transaction has been lost because others have rolled it back or because
+of an error in another thread, then your ``commit()`` raises an error, so that
+you can repeat the transaction. This only works if you have called ``begin()``.
+
+In autocommit mode, a statement that is repeated on a new connection can in rare
+cases be reported as failed although it has been stored, namely if another
+thread calls ``begin()`` on the same shared connection at this moment.
+
+It is planned that ``begin()`` will always provide you with a connection of your
+own in DBUtils 3.3.
 
 
 Session settings and transactions

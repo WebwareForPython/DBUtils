@@ -18,34 +18,33 @@ Bugfixes:
   other threads could commit changes from a transaction that was still open.
   You should call ``rollback()`` or close the connection after such an error.
   Until then, the connection is not shared and not reopened transparently.
-* After an error in a transaction, including a failed ``commit()``, ``PooledDB``
-  does not share the connection with further threads until ``rollback()`` or
-  ``commit()`` is called or all threads using the connection have returned it,
-  even if it has been replaced. Before, a ``rollback()`` called after such an
-  error could remove changes that another thread had made on the same connection
-  in the meantime.
-* Fixed ``PooledDB`` sharing a connection if another thread started a
-  transaction on it while it was checked with a ping.
+* ``PooledDB`` now shares a connection with further users only when everybody
+  who has started a transaction on it with ``begin()`` has also ended it or
+  returned the connection. Before, it could already be shared again after an
+  error in the transaction or when another user had ended it, and a following
+  ``rollback()`` could then remove changes of somebody else.
+* When a transaction on a shared connection has been lost because of another
+  user of the same connection, ``commit()`` now raises an error. Before, it
+  could succeed although nothing had been stored.
 * Fixed ``PooledDB`` with shared connections losing a transaction when another
-  thread reopened the connection at the same time.
+  thread reopened the connection, checked it with a ping or was still handling
+  an error at the same time.
 * If a pending transaction cannot be rolled back, ``PooledDB`` and
   ``PersistentDB`` now close the connection and open a new one when needed,
-  instead of using the same connection again.
-* Fixed ``PooledDB`` with shared connections losing the changes of a new
-  transaction while another thread was still handling an error in a previous
-  transaction on the same connection.
-* Threads waiting for a shared connection of a ``PooledDB`` are now woken up
-  when another thread calls ``commit()`` or ``rollback()`` on it, even if that
-  thread keeps the connection open.
-* Fixed threads waiting for a dedicated connection of a ``PooledDB`` not being
-  woken up when a connection was returned to the pool while other threads were
-  waiting for a shared connection.
+  instead of using the same connection again. Connections that have been closed
+  with ``PooledDB.close()`` while in use are not used again either.
+* Threads waiting for a connection of a ``PooledDB`` are now always woken up
+  when they can get one. Before, this could be missed when another thread ended a
+  transaction but kept the connection, or when other threads were waiting for
+  another kind of connection.
 * Cursors that have been created before a connection was replaced now use the
   new connection.
 
 Documentation:
 
-* Added a section explaining how to handle errors in transactions.
+* Added sections explaining how to handle errors in transactions and how to use
+  transactions on shared connections. You should use dedicated connections for
+  transactions if other threads can use shared connections at the same time.
 
 3.2.1
 =====

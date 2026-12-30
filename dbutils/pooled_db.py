@@ -156,9 +156,10 @@ Licensed under the MIT license.
 from contextlib import suppress
 from functools import total_ordering
 from threading import Condition
+from weakref import WeakMethod
 
 from . import __version__
-from .steady_db import connect
+from .steady_db import connect, finalize
 
 __all__ = [
     'PooledDB', 'PooledDedicatedDBConnection',
@@ -347,6 +348,9 @@ class PooledDB:
                             con = self.steady_connection()
                         else:
                             con._ping_check()  # check this connection
+                        # the connection must not keep the pool alive
+                        con._shareable_again = WeakMethod(
+                            self._transaction_ended)
                         con = SharedDBConnection(con)
                         self._connections += 1
                         break
@@ -356,8 +360,7 @@ class PooledDB:
                     # as long as we may still have to wait for it
                     con = self._shared_cache[0]
                     if con.con._is_reserved():
-                        # do not share connections which are in a transaction
-                        # (or waiting for a rollback after an error in it),
+                        # do not share connections which are in a transaction,
                         # wait until the situation has changed and start over,
                         # since by then the connection may have become idle
                         # and been removed from the shared cache altogether
@@ -398,21 +401,17 @@ class PooledDB:
         """Decrease the share of a connection in the shared cache."""
         with self._lock:
             con.unshare()
-            shared = con.shared
-            if not shared:  # connection is idle
+            if not con.shared:  # connection has become idle
                 # try to remove it from shared cache
                 with suppress(ValueError):  # if pool has already been closed
                     self._shared_cache.remove(con)
-            else:
-                # Others still use it.  Usually, waiting threads have already
-                # been notified if it can be shared again, but make sure that
-                # no thread is missed, since it would then wait forever.
-                self._lock.notify_all()
-        if not shared:  # connection has become idle,
-            self.cache(con.con)  # so add it to the idle cache
+                self.cache(con.con)  # and add it to the idle cache
 
     def _transaction_ended(self):
-        """Wake up the threads waiting for the end of a transaction."""
+        """Wake up the threads waiting for a shareable connection.
+
+        This is called by the shared connections when they may be shareable.
+        """
         # Only lock the pool if this is really necessary, since it can be
         # locked for a long time while another connection is established.
         # No thread is missed, see the _wait_for_transaction() method.
@@ -451,7 +450,7 @@ class PooledDB:
                 while self._shared_cache:
                     con = self._shared_cache.pop(0).con
                     with suppress(Exception):
-                        con.close()
+                        con._discard()
             self._lock.notify_all()
 
     def __del__(self):
@@ -520,7 +519,7 @@ class PooledDedicatedDBConnection:
         """Delete the pooled connection."""
         # builtins (including Exceptions) might not exist anymore
         try:  # noqa: SIM105
-            self.close()
+            finalize(self.close)
         except:  # noqa: E722, S110
             pass
 
@@ -599,11 +598,35 @@ class PooledSharedDBConnection:
         # Instead of actually closing the connection,
         # unshare it and/or return it to the pool.
         if self._con:
+            self._con._leave(id(self))
             self._pool.unshare(self._shared_con)
             self._shared_con = self._con = None
 
+    def begin(self, *args, **kwargs):
+        """Indicate the beginning of a transaction.
+
+        The connection is not shared with further threads until this user
+        calls commit() or rollback() or closes the pooled connection.
+        """
+        self._get_con()._begin(id(self), args, kwargs)
+
+    def cursor(self, *args, **kwargs):
+        """Return a new Cursor Object using the connection."""
+        con = self._get_con()
+        try:
+            cursor = con.cursor(*args, **kwargs)
+        except Exception:
+            con._set_informed(id(self))
+            raise
+        cursor._user = id(self)
+        return cursor
+
     def commit(self):
-        """Commit any pending transaction."""
+        """Commit any pending transaction.
+
+        This raises an error if the transaction has been lost because of
+        another user who was already sharing the connection at the beginning.
+        """
         self._end_transaction('commit')
 
     def rollback(self):
@@ -611,13 +634,27 @@ class PooledSharedDBConnection:
         self._end_transaction('rollback')
 
     def _end_transaction(self, method):
-        """End a transaction and let waiting threads share the connection."""
+        """End a transaction so that the connection can be shared again."""
+        con = self._get_con()
+        # reserve the connection even if begin() has not been called
+        con._add_user(id(self))
+        has_ended = True
+        try:
+            con._end_transaction(method, id(self))
+        except Exception as error:
+            # after a failed commit, a rollback can be expected to follow
+            has_ended = method != 'commit' or con._is_unsupported(
+                error, method)
+            raise
+        finally:
+            if has_ended:
+                con._remove_user(id(self))
+
+    def _get_con(self):
+        """Get the underlying SteadyDB connection."""
         if not self._con:
             raise InvalidConnectionError
-        try:
-            getattr(self._con, method)()
-        finally:  # the transaction can also have ended after an error
-            self._pool._transaction_ended()
+        return self._con
 
     def __getattr__(self, name):
         """Proxy all members of the class."""
@@ -629,7 +666,7 @@ class PooledSharedDBConnection:
         """Delete the pooled connection."""
         # builtins (including Exceptions) might not exist anymore
         try:  # noqa: SIM105
-            self.close()
+            finalize(self.close)
         except:  # noqa: E722, S110
             pass
 

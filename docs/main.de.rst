@@ -680,23 +680,40 @@ Transaktion startet oder abschließt, wenn Sie die Verbindung von ``PooledDB``
 erhalten haben. Die Verbindung wird dadurch am Ende nur an den Pool
 zurückgegeben.
 
-Wenn Sie gemeinsam genutzte Verbindungen verwenden (``maxshared``), beachten
-Sie bitte auch Folgendes:
+Transaktionen auf gemeinsam genutzten Verbindungen
+--------------------------------------------------
+Wenn Sie ``begin()`` auf einer gemeinsam genutzten Verbindung aufrufen
+(``maxshared``), teilt ``PooledDB`` diese erst dann wieder mit weiteren
+Benutzern, wenn alle, die darauf eine Transaktion gestartet haben, ``commit()``
+oder ``rollback()`` aufgerufen oder die Verbindung zurückgegeben haben. Wenn Sie
+dies vergessen, müssen andere Threads eventuell warten oder erhalten einen
+Fehler, weil es zu viele Verbindungen gibt.
 
-* Nach einem Fehler in einer Transaktion teilt ``PooledDB`` die Verbindung erst
-  dann wieder mit weiteren Threads, wenn ``rollback()`` oder ``commit()``
-  aufgerufen wurde oder alle Threads, die sie benutzen, sie an den Pool
-  zurückgegeben haben. Wenn Sie dies vergessen, müssen andere Threads eventuell
-  warten oder erhalten einen Fehler, weil es zu viele Verbindungen gibt.
-* Wenn sich bereits mehrere Threads eine Verbindung teilen und einer davon
-  ``begin()`` aufruft, dann teilen sie sich diese auch weiterhin. Was die
-  anderen Threads tun, ist dann Teil derselben Transaktion, und sie können diese
-  auch abschließen oder zurückrollen. Verwenden Sie eine dedizierte Verbindung
-  für Ihre Transaktionen, wenn dies ein Problem sein kann.
-* Ein Fehler kann auch dann verhindern, dass die Verbindung mit weiteren Threads
-  geteilt wird, wenn Sie nicht selbst ``begin()`` aufgerufen haben, sondern ein
-  anderer Thread auf derselben Verbindung in einer Transaktion war. Rufen Sie
-  daher auch nach einem solchen Fehler ``rollback()`` auf.
+.. warning::
+    Wenn sich andere die Verbindung aber *bereits* mit Ihnen teilen, während Sie
+    ``begin()`` aufrufen, dann teilen sie sich diese auch weiterhin. Was sie tun,
+    ist dann Teil derselben Transaktion, und das erste ``commit()`` oder
+    ``rollback()`` von einem von ihnen beendet sie für alle. Insbesondere können
+    andere dadurch Änderungen festschreiben, die Sie zurückrollen wollen.
+
+    Verwenden Sie daher für Transaktionen immer dedizierte Verbindungen, wenn
+    andere Threads gleichzeitig gemeinsam genutzte Verbindungen verwenden
+    können::
+
+      db = pool.dedicated_connection()
+
+Wenn Ihre Transaktion verloren gegangen ist, weil andere sie zurückgerollt haben
+oder weil in einem anderen Thread ein Fehler aufgetreten ist, dann meldet Ihr
+``commit()`` einen Fehler, so dass Sie die Transaktion wiederholen können. Dies
+funktioniert nur, wenn Sie ``begin()`` aufgerufen haben.
+
+Im Autocommit-Modus kann ein Befehl, der auf einer neuen Verbindung wiederholt
+wird, in seltenen Fällen als fehlgeschlagen gemeldet werden, obwohl er
+gespeichert wurde, nämlich dann, wenn ein anderer Thread in diesem Moment
+``begin()`` auf derselben gemeinsam genutzten Verbindung aufruft.
+
+Es ist geplant, dass Sie in DBUtils 3.3 durch ``begin()`` immer eine eigene
+Verbindung erhalten.
 
 
 Sitzungseinstellungen und Transaktionen
